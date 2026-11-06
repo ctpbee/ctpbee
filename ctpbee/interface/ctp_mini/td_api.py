@@ -1,5 +1,5 @@
 from .lib import *
-from ..func import get_folder_path, LoginRequired
+from ..func import get_folder_path, LoginRequired, close_native_api
 
 
 class MTdApi(MiniTdApi, LoginRequired):
@@ -372,6 +372,7 @@ class MTdApi(MiniTdApi, LoginRequired):
         if not self.connect_required:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcTraderApi(str(path) + "\\Td")
+            self._api_created = True
 
             self.subscribePrivateTopic(0)
             self.subscribePublicTopic(0)
@@ -503,5 +504,4 @@ class MTdApi(MiniTdApi, LoginRequired):
 
     def close(self):
         """"""
-        # if self.connect_status:
-        #     self.()
+        close_native_api(self)

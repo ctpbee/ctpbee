@@ -143,7 +143,7 @@ async def main():
     th3 = threading.Thread(target=flood)
     th3.start()
     th3.join()
-    await wait_until(lambda: feed3.delivered + feed3.dropped == 1000)
+    await wait_until(lambda: feed3.delivered + feed3.mailbox_dropped == 1000)
     await asyncio.wait_for(c3, timeout=5)
     check("T3 满队列丢最旧保最新",
           feed3.dropped > 0 and out3 and out3[-1] == 999,
@@ -298,7 +298,8 @@ async def main():
     th8 = threading.Thread(target=stress)
     th8.start()
     th8.join()
-    await wait_until(lambda: feed8.delivered == N8 - feed8.filtered - feed8.filter_errors)
+    await wait_until(lambda: feed8.delivered + feed8.mailbox_dropped
+                     + feed8.filtered + feed8.filter_errors == N8)
     await feed8.close()
     await asyncio.wait_for(c8, timeout=5)
     expect = [i for i in range(N8) if i % 3 != 0]
@@ -326,7 +327,9 @@ async def main():
     feed9._wake_pending = False
     try:
         feed9._on_signal("x")  # loop 已关: 不得抛异常(CTP 回调链安全)
-        ok9 = feed9.received == 1 and len(feed9._mailbox) == 1
+        ok9 = (feed9.received == 1 and not feed9._mailbox
+               and feed9._closed and feed9.dropped == 1
+               and feed9.mailbox_dropped == 1)
     except Exception:
         ok9 = False
     feed9._loop = real_loop
@@ -382,7 +385,7 @@ async def main():
     th11 = threading.Thread(target=flood11)
     th11.start()
     th11.join()
-    await wait_until(lambda: feed11.delivered == 100)
+    await wait_until(lambda: feed11.delivered + feed11.mailbox_dropped == 100)
     full_ok = feed11.qsize == 5
     await feed11.close()
     gate11.set()
@@ -481,7 +484,7 @@ async def main():
     thb2.join()
     feed_us = (time.perf_counter() - t0) / N_BENCH * 1e6
     e0 = time.perf_counter()
-    await wait_until(lambda: bfeed.delivered + bfeed.dropped == N_BENCH, timeout=10)
+    await wait_until(lambda: bfeed.delivered + bfeed.mailbox_dropped == N_BENCH, timeout=10)
     e2e_us = (time.perf_counter() - e0) / N_BENCH * 1e6
     await bfeed.close()
 

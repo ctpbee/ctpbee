@@ -245,11 +245,10 @@ app.release()
 expect = [(r["local_symbol"],
            datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M:%S"),
            r["close_price"]) for r in rows]
-# 既有怪癖(非本轮引入): VessData.last_bar 在 return 前执行 next(), 数据源
-# 的【最后一根 bar】随 StopIteration 被丢弃、不分发 —— 两版差分实现同形,
-# test_backtest_hotpath 一直锁定此行为。修正它属于功能变更, 本轮不动。
+# The 2026-11-06 functional review fixed final-row loss. Replay must now
+# deliver the full input, including the last row of every source.
 check("E6a 端到端: 策略收到的每根 bar(symbol/datetime/close)与数据源逐项相等",
-      ctr.bars == expect[:-1], f"{len(ctr.bars)} bars (末根被既有行为丢弃)")
+      ctr.bars == expect, f"{len(ctr.bars)} bars (完整回放)")
 check("E6b init 事件恰好触发一次", ctr.init == 1)
 print(f"\n基准: 回测 {per_bar:.2f} us/bar (本轮优化前 11.74, 含 20 结算日)")
 

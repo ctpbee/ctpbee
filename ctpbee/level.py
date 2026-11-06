@@ -304,6 +304,11 @@ class Action(object):
         Returns:
           str: 发单id
         """
+        if getattr(self.app, "engine_method", None) == "async":
+            engine = self.app._async_engine
+            if engine is None:
+                raise RuntimeError("async engine has not started")
+            engine.ensure_order_allowed()
         return self.app.trader.send_order(order, **kwargs)
 
     @check(type_="trader")
@@ -437,10 +442,12 @@ class CtpbeeApi(BeeApi):
             if event.type == EVENT_INIT_FINISHED:
                 if not self.__init_ready:
                     self.__init_ready = True
-                    self.on_init(True)
+                    return self.on_init(True)
+            elif event.type == EVENT_TIMER:
+                return self.on_realtime()
             else:
                 func = self.map[event.type]
-                func(self, event.data)
+                return func(self, event.data)
 
     def __init__(self, extension_name, app=None, **kwargs):
         """

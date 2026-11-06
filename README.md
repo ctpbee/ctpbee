@@ -129,8 +129,27 @@ if __name__ == '__main__':
     app.config.from_mapping(info)  # loading config from dict object
     cta = CTA("cta")
     app.add_extension(cta)
-    app.start() 
+    app.run()
 ```
+
+## Windows Ctrl+C 退出
+
+控制台脚本使用 `app.run()` 持续运行；`thread`、`async` 均支持 Ctrl+C / Ctrl+Break 清理退出。
+`start()` 保留用于嵌入宿主程序的非阻塞启动。详见 [控制台退出说明](docs/console-shutdown.md)。
+
+## asyncio 引擎
+
+使用 `CtpBee(..., engine_method="async")` 和 `async def on_tick(...)`，
+通过 `await app.start()` / `await app.aclose()` 管理生命周期，或使用
+`app.run()` / `asyncio.run(app.run_async())` 持续运行并处理 Ctrl+C。下单接口仍直接同步发送。
+支持异步策略、工具订阅、回测以及 Redis 中继，详见 [asyncio 使用说明](docs/async-engine.md)。
+离线运行示例：`python -m examples.async_backtest`。
+
+`Mode.DISPATCHER` 的 thread / async 中继仅在 Redis 行情通道有订阅客户端时才入队发送；
+无人订阅时直接丢弃，检测到断开后清空待发行情，重连不补发旧数据。
+后台默认每 0.5 秒检查一次订阅状态，可通过 `RELAY_SUBSCRIBER_INTERVAL` 调整。
+中继模式会在启动行情/交易账户前检查 Redis 响应、行情订阅查询和订单通道的订阅确认；
+检查失败即终止启动，报告 Redis 地址及原因。`RELAY_STARTUP_TIMEOUT` 默认为 5 秒。
 
 ## 功能支持
 

@@ -504,12 +504,13 @@ class LocalStack(object):
 
     def del_app(self, name):
         with self.lock:
-            if name in self._simple.keys():
-                index = self._local.index(self._simple.get(name))
-                self._simple[name].release()
-                del self._simple[name]
-                self._local[index].release()
-                del self._local[index]
+            app = self._simple.pop(name, None)
+            if app is None:
+                return
+            self._local = [item for item in self._local if item is not app]
+        # Release once, outside the registry lock. Async apps return a
+        # coroutine so callers can await del_app(name).
+        return app.release()
 
     def pop(self):
         """Removes the topmost item from the stack, will return the
@@ -535,9 +536,13 @@ class LocalStack(object):
 
 
 _app_context_ctx = LocalStack()
+_async_app = ContextVar("ctpbee_async_app")
 
 
 def _find_app():
+    scoped = _async_app.get(None)
+    if scoped is not None:
+        return scoped
     # 返回栈顶的app变量.
     top = _app_context_ctx.top
     if top is None:
@@ -552,7 +557,7 @@ def _get_app(name):
 
 
 def _del_app(name):
-    _app_context_ctx.del_app(name)
+    return _app_context_ctx.del_app(name)
 
 
 current_app = LocalProxy(_find_app)

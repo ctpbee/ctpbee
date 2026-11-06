@@ -448,6 +448,7 @@ class RHTdApi(RohonTdApi, LoginRequired):
             path = get_folder_path(
                 self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcTraderApi(str(path) + "\\Td")
+            self._api_created = True
             self.subscribePrivateTopic(subscribe_info[0])
             self.subscribePublicTopic(subscribe_info[1])
             self.registerFront(info.get("td_address"))
@@ -593,5 +594,4 @@ class RHTdApi(RohonTdApi, LoginRequired):
 
     def close(self):
         """"""
-        if self.connect_required:
-            p = self.exit()
+        close_native_api(self)

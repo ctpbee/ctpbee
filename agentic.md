@@ -150,11 +150,12 @@ multi-settlement, long+short run executed by the new code and by the restored
 old code, asserting identical `daily_life`, identical trade blotter (uuid order
 ids excluded) and identical final balance.
 
-Known pre-existing edges the suite locks instead of fixing: a night bar on the
-last calendar day (`2026-12-31`) raises `IndexError`, a non-trading day whose
-predecessor is also non-trading raises `ValueError`, and sending an order on the
-**first** bar of a backtest raises `AttributeError` because `LocalLooper.datetime`
-is only assigned after the bar is dispatched.
+Known pre-existing calendar edges the suite locks instead of fixing: a night
+bar on the last calendar day (`2026-12-31`) raises `IndexError`, and a
+non-trading day whose predecessor is also non-trading raises `ValueError`.
+The first-bar order `AttributeError` was fixed on 2026-11-06: settlement sees
+the previous timestamp, then matching and strategy callbacks see the current
+timestamp. Orders and fills now carry the current row's time.
 
 ## Async roadmap (Phase 0 landed 2026-10-10)
 
@@ -171,25 +172,39 @@ cost ~5-10x):
 
 Phases:
 
-- **Phase 0 (landed)** — `ctpbee.aio.AsyncFeed`: a plain blinker receiver whose
-  producer side is `deque.append` + an atomic wake flag (one thread crossing
-  per batch), drained on the loop into a bounded `asyncio.Queue` with
-  drop-oldest (same policy as `Dispatcher._tick_queue`). Consumers write
-  `async for event in feed:`. Does not alter any existing dispatch path; the
-  `@frozen` / no-import-in-hot-loop rules apply unchanged.
-- Phase 1 (sketch) — `engine_method="async"` (the constructor parameter and
-  its error message already reserve it): `AsyncRecorder` with coroutine
-  `process_*`, `async def on_tick` strategies, `refresh_query` thread and
-  Dispatcher threads become loop tasks. **The order path
-  (`action.buy` → C++ send) stays a direct synchronous call** — no 20 µs loop
-  round-trip on the latency-critical leg.
-- Phase 2 (sketch) — looper replay as async iteration (`VessData.__aiter__`),
-  no threads at all in backtest; natural fit for concurrent fill models.
+- **Phase 0 (landed)** — `ctpbee.aio.AsyncFeed`: a plain blinker receiver with
+  a bounded mailbox and coalesced wakes. A short shared lock protects mailbox
+  capacity, counters and wake ownership across producers; filters and loop
+  scheduling execute outside that lock. The loop drains at most `batch_size`
+  events per callback (default 1024) into a bounded `asyncio.Queue` with
+  drop-oldest. `mailbox_maxsize` defaults to `maxsize`; mailbox eviction is
+  counted in both `mailbox_dropped` and `dropped`. Consumers write
+  `async for event in feed:` on the owning loop. `close()` may be forwarded
+  from another running loop and waits for the final drain/stop marker;
+  cancelling the caller does not cancel cleanup. Overlapping reads fail
+  explicitly. No existing dispatch path is changed.
+- **Phase 1 (landed 2026-11-06)** — `engine_method="async"` creates an
+  `AsyncRecorder` and an `AsyncEngine` on the caller's running loop. Sync and
+  async callbacks/tools are awaited sequentially after recorder state updates.
+  Timers/account queries and Redis relay workers are loop tasks. Native
+  connect/close run in an executor; **the order path stays a direct synchronous
+  call**. Market and reliable events have separate bounded FIFO lanes merged
+  by arrival sequence. Market overflow evicts old market data only; reliable
+  overflow retains the triggering event, rejects subsequent input, disables
+  new orders and surfaces `AsyncEngineOverflow` while shutting down. Lifecycle
+  operations are owner-loop operations; `app.stop()` is a thread-safe request.
+  See `docs/async-engine.md` and the offline `examples/async_backtest.py`.
+- **Async replay (landed)** — the existing synchronous data iterators feed
+  the async engine one row at a time, waiting for all callbacks and nested
+  order events before advancing. Concurrent starts share one replay task.
+  Native async data sources (`add_data` over `__aiter__`) remain future work.
 
-Wake-flag pairing (do not reorder — a race strands events in the mailbox):
-producer does `[append; read flag]`, drain does `[flag=False; re-read
-mailbox]`. Under the GIL each statement is atomic, so in every interleaving
-either the drain sees the event or the producer sees the open flag.
+Wake ownership (2026-11-06 follow-up): append and wake-flag checks are in the
+same metadata critical section. A drain retains wake ownership while a batch
+is processed, then either schedules a continuation or releases the flag under
+that same lock. Never invoke a user filter, a blinker disconnect or a loop
+scheduling method while holding it. This replaces the earlier GIL-dependent
+flag pairing and also protects exact multi-producer eviction counts.
 
 ## Conventions and known edges (read before touching)
 
@@ -205,11 +220,13 @@ either the drain sees the event or the producer sees the open flag.
   fallback silently stop recognizing trading days. Replace the calendar source
   (hft `trading_date` table is the intended single source of truth) or bump
   the list before 2027.
-- **`VessData.last_bar` drops each source's final bar** (pre-existing, locked
-  by the differential suites): `next()` runs before `return`, so the last bar
-  of every data source is swallowed by the `StopIteration` that ends the
-  replay and is never dispatched to strategies. Fixing it changes backtest
-  results and is therefore a functional decision, not an optimization.
+- **Replay completeness changed on 2026-11-06**: `VessData` now delivers every
+  source's final row and continues other sources until all are exhausted.
+  Earlier versions stopped the whole replay at the first exhausted source.
+  Historical backtest results can change; the differential suite uses a slow
+  oracle with this intentional correction, while preserving its original
+  oracle for import-cache checks. Sources may be generators; empty sources
+  are skipped, entirely empty input and duplicate symbols raise `ValueError`.
 - **Keep the three `md_api.py` copies in sync**; shared helpers
   (`build_tick_datetime`) prevent drift for the parsing path.
 - **No optional-dependency `import` inside per-tick / per-bar loops.** A
@@ -240,13 +257,23 @@ real Redis): `python tests/<name>.py` exits non-zero on failure.
 | `test_dispatcher.py` | 11 | Dispatcher relay hardening (queue isolation, failure containment, LRU, overflow drop) |
 | `test_tool_register.py` | 15 | standalone tool_register primitive (order/dedup/unregister, isolation, key isolation, snapshot) + Tool integration |
 | `test_config_env.py` | 8 | `Config.from_envvars` (override, typed parsing, fallback, strict mode, prefix) |
-| `test_backtest_hotpath.py` | 32 | looper hot path vs inlined pre-optimization oracles: O(1) calendar primitives + `trade_day_of` exhaustive over all 8800 calendar dates and all natural days 2025-2026 (values **and** exception type/message), cache observability (memo hits, single `data_api` probe), optional-dependency branch still converting `data_api` entities, end-to-end differential backtest (new vs old code path: identical daily settlements, trade blotter and balance) |
+| `test_backtest_hotpath.py` | 33 | O(1) calendar primitives and exhaustive trade-day equivalence, import-cache observability, optional `data_api` conversion, end-to-end comparison against a slow oracle with corrected tail delivery: identical settlements, trades, balance and full input count |
 | `test_upper_layers.py` | 66 | end-to-end upper-layer simulation with a FakeApp + isolated global signals: constant data objects & frozen protection, Recorder event flow (tick/order/trade/position/account/contract/last, INSTRUMENT_INDEPEND, active-order bookkeeping, init-once), local position deep cases (SHFE vs non-SHFE close priority, frozen spill, order splitting, yesterday conversion), DDDR/UDDR serialization round-trips, Hickey session windows / trade-day derivation, CtpbeeApi `__call__`/`route`/`register`/`subscribe`, Config loaders |
 | `test_review_fixes.py` | 16 | 2026-10-10 review fixes: suspend/enable actually freezing dispatch, `_reset_init` re-firing `on_init`, `route()` per-instance map isolation, looper `cancel_order`/`cancel_all` (frozen guard + margin/fee release), per-contract matching (no cross-month fills), `close_position_by_amount` end-to-end, `SIM_PRIMARY_CASH`, `clear_all` completeness, `_to_df` explicit columns, `result()` plot-free, `get_result` non-negative elapsed |
 | `test_async_feed.py` | 17 | `AsyncFeed` mailbox bridge (async Phase 0): cross-thread delivery on real tick signal, single-producer ordering, drop-oldest with slow consumer, loop-side filter, multi-signal merge, non-interference with sync blinker receivers, `close()` semantics (disconnect / drain / sentinel), stress conservation (`consumed+qsize+dropped+filtered+filter_errors == received`), loop-closed safety on producer, auto-start on first iteration; review regressions: sentinel forced through a full queue on close, raising filter must not kill the drain (flag unstranding), `async for` on a closed-never-started feed; benchmark: producer delta vs bare signal |
-| `test_perf_equiv.py` | 12 | second perf sweep equivalence: `covert_datetime` fast path vs inline dual-strptime oracle (58 string cases incl. single-digit fields, `.%f`, garbage — values **and** exception types; int timestamps; datetime passthrough), `TickData`/`BarData` single-split `__post_init__` vs oracle (derived fields, no-dot IndexError, symbol+exchange construction), `_alpha_of` memo vs old expression, `_COMMON_SIGNALS`/`_TICK_SIGNAL` singleton identity across all three `md_api` copies, `match_deal` empty-pending zero side effects, end-to-end bar-for-bar replay equality (incl. the documented final-bar drop) |
+| `test_perf_equiv.py` | 12 | second perf sweep equivalence: `covert_datetime` fast path vs inline dual-strptime oracle (58 string cases incl. single-digit fields, `.%f`, garbage — values **and** exception types; int timestamps; datetime passthrough), `TickData`/`BarData` single-split `__post_init__` vs oracle (derived fields, no-dot IndexError, symbol+exchange construction), `_alpha_of` memo vs old expression, `_COMMON_SIGNALS`/`_TICK_SIGNAL` singleton identity across all three `md_api` copies, `match_deal` empty-pending zero side effects, end-to-end complete bar-for-bar replay equality |
+| `test_examples_strategies.py` | 15 | example strategy symbol normalization, incremental spread bars and simulated order gating |
+| `test_review_20261106.py` | 19 | complete multi-source replay and iterator protocol, generator/empty/duplicate inputs, first-bar order and current fill timestamps, pending-mailbox close/overflow/in-flight producer/iterator exhaustion/filter truth errors, Dispatcher full-queue shutdown/subscription cleanup/reconnect, interface reload |
+| `test_async_safety.py` | 18 | owner-loop validation, transactional start, bounded producer backlog, fair batch draining, sync-filter validation, single-consumer enforcement, cross-loop close, cancellation-safe cleanup, multi-producer ordering/coalesced wakes/conservation, closed-loop cleanup, payload finalizers outside the metadata lock, accurate engine support message |
+| `test_async_engine.py` | 30 | native cross-thread events, ordered awaited callbacks/tools, direct order submission, market vs reliable overflow, task-based timers/queries/Redis, startup rollback and cancellation, reload, close cancellation/timeouts, scoped current_app in callbacks/tasks/native lifecycle, private timers, async del_app, concurrent replay starts and complete sync/async differential backtest |
+| `test_console_shutdown.py` | 8 | both runners under real Windows Ctrl+C/Ctrl+Break in dedicated hidden consoles, startup/backtest interruption, programmatic stop, handler restoration and thread relay cleanup; subprocesses assert clean exit with no leftover threads |
+| `test_native_lifecycle.py` | 4 | all six CTP/mini/Rohon MD/TD adapters: release before login/after disconnect, no release before creation, failed connect cleanup, idempotence and release retry; native methods mocked |
+| `test_review_regressions.py` | 8 | SIGINT under Event.wait's lock, deferred stop callbacks and latch reset, concurrent runners exiting out of order, signal fan-out, native local order-ID routing across all gateways, cancel index updates, dotted and numeric bare IDs |
+| `test_relay_subscribers.py` | 22 | thread/async relay admission by market-channel subscriptions, idle dropping without Redis hot-path calls, disconnect/backlog discard and fresh-only reconnect, publish receiver counts, Redis failure/recovery, independent order forwarding, concurrent producer/disconnect, background worker shutdown, cancellation, interval validation, both stale-response interleavings and backlog disposal outside the callback lock |
+| `test_relay_startup.py` | 14 | thread/async dispatcher PING, NUMSUB and order SUBSCRIBE acknowledgement before native initialization; connection/permission/ack timeout failures on both start and run entries, cleanup/cancellation, reuse of the confirmed subscription, console stop before account connect, API mode skipping Redis |
 
-206 checks in total across the 11 suites.
+330 checks in total across the 19 suites. The perf-equivalence replay now
+expects the complete input, including final rows (2026-11-06 correction).
 
 Behavioral quirks locked by characterization (see suite comments):
 `PositionData.local_position_id` uses `str(enum)` (`ag2612.SHFE.Direction.LONG`);
@@ -261,6 +288,14 @@ self-consistent — fixed (see changelog 2026-08-21g).
 
 | Date | Change |
 |---|---|
+| 2026-11-06h | Dispatcher startup now validates Redis PING, tick NUMSUB and an acknowledged order SUBSCRIBE before connecting native accounts; failed checks close resources and report endpoint/cause. Only Mode.DISPATCHER requires this; Mode.API skips Redis. Reuse the confirmed subscription, poll reads with finite waits for clean stop and old-client idle compatibility, disable implicit sync command retries and configure socket timeouts. Async startup has an overall timeout, preserves cancellation and closes both resources on failure. Console polling precedes native thread initialization. Fixed review findings: positive async publish replies cannot reopen a disconnected gate, stale positive NUMSUB replies are rejected by state generation, and thread backlog disposal runs outside the callback lock after swapping queues. Original review probes now show zero queued ticks with zero subscribers and callback wait about 0.01 ms instead of 41.84 ms. Added 14 startup checks plus 3 concurrency regressions; all 330 checks across 19 suites pass. |
+| 2026-11-06g | Thread and async market relays now admit ticks only while `PUBSUB NUMSUB TICK_KERNEL` reports direct subscribers. Background checks default to 0.5 s (`RELAY_SUBSCRIBER_INTERVAL`); tick callbacks never query Redis. Zero publish receivers, failed checks/publishes and shutdown disable admission and discard pending relay ticks. Thread admission and clearing share a short lock; async monitoring is an owner-loop task. Existing local clients use SUBSCRIBE; pattern-only subscriptions are not counted. Order forwarding and local recorder/strategy processing remain independent. Added 19 offline subscriber lifecycle/error/concurrency checks and extended async engine integration; all 313 checks across 18 suites pass, including real Windows console control events. |
+| 2026-11-06f | Fixed three confirmed review findings. Console handlers only set a lock-free latch; runner polls/watchers invoke stop outside the signal handler. Main-thread runners share one process registration and restore the original handlers after the last exit, regardless of exit order; one signal stops all of them. Relay maps normalize native local IDs to bare string keys, shared with callbacks and cancellations; the test trader now returns the real local-ID format. All seven initial reproduction checks failed before the fix; with numeric-ID coverage there are eight new checks, 294 total across 17 suites. |
+| 2026-11-06e | Native shutdown follow-up: all six CTP/mini/Rohon adapters track API creation and share `close_native_api`, so close releases resources before login and after disconnect as well as while connected. Mini TD close is implemented; successful close is idempotent and failed release remains retryable. No tick parsing changes. Four regression checks cover all six implementations with mocked native calls; total 286 checks across 16 suites. |
+| 2026-11-06d | Added a common blocking `app.run()` console entry for thread and async engines, main-thread signal handling with Windows-compatible polling, SIGINT/SIGBREAK/SIGTERM handling and restoration. Thread shutdown now stops/joins refresh and relay workers cooperatively, closes interfaces and unregisters recorder callbacks; startup and backtest loops honor stop requests. Async-owned tasks and native executor calls carry their app context; timers do not subscribe to legacy global broadcasts. Added 8 console checks (including real Windows control events) and 2 additional async integration cases. Total 282 checks across 15 suites. See `docs/console-shutdown.md`. |
+| 2026-11-06c | Implemented the async engine, async recorder/strategy and tool dispatch, task-local app context, safe native startup/shutdown, per-app async refresh/timers, task-based Redis relay, and serial async backtest replay with shared concurrent starts. Reliable events have fail-closed capacity handling; action.send_order remains synchronous and is disabled during failure/shutdown/reload. Added lifecycle APIs, offline example and `docs/async-engine.md`; async del_app releases exactly once outside the registry lock. Added 28 integration checks; total 272 across 14 suites, with sync/async settlements, trades and balance compared. Native CTP and Redis servers were simulated. |
+| 2026-11-06b | Async follow-up: 10 failures reproduced across 13 initial safety scenarios. Bound the producer mailbox (default capacity = delivery maxsize), count pre-delivery drops separately, protect producer metadata with a short lock, drain bounded batches to yield the loop, validate start/iteration ownership, roll back failed signal connections, reject async predicates, enforce one pending consumer, await owner-side completion on cross-loop close and shield cleanup from cancellation, discard/disconnect after owner-loop closure. Discarded payload references are released outside the lock to prevent reentrant finalizer deadlocks. Clarified that the async engine is not implemented. Added 18 safety checks; total 244 across 13 suites. The safety suite also passes with asyncio debug enabled; original hot-path benchmark still passes. See the review's async follow-up for overload semantics and remaining limits. |
+| 2026-11-06 | Functional review: complete multi-source replay (including final rows), iterator/generator support and explicit empty/duplicate-source errors; initialize current looper time before matching/callbacks; flush AsyncFeed mailbox before stop marker, contain in-flight producers and filter truth-value failures, preserve iterator exhaustion; Dispatcher shutdown marker survives full queues, subscriptions close on failure/stop, reconnect backoff is interruptible; `reload()` resets the interface gate; discover packages so wheels include Rohon. Added 19 regressions and a full-count differential check, 226 checks across 12 suites pass. Wheel built and imported in isolation, including Rohon and report templates. See `docs/review-2026-11-06.md` for compatibility and remaining boundaries. |
 | 2026-08-21 | Hot-path optimization: `build_tick_datetime` (+ActionDay cache) shared by ctp/ctp_rohon/ctp_mini; `@frozen` guard via `sys._getframe`; `Entity.__init__` bulk init. Equivalence suite `tests/test_hotpath_optimization.py` (10 checks) + benchmarks. No public API change; only behavior delta: empty ActionDay now falls back to today instead of raising. |
 | 2026-08-21b | Position hot path (`data_handle/local_position.py`): `update_tick`/`update_bar` skip pnl recompute when inputs are unchanged — pnl is a pure function of `(last_price, pre_settlement, positions, avg prices, size)`; the signature is compared against **current** attributes so external mutations (trade/position callbacks, yesterday-holding conversion) always trigger a recompute on the next tick (no stale pnl). `LocalPositionManager.update_tick/update_bar` use a single dict lookup. Benchmarks (both-side positions): recompute 0.31 µs → skip 0.10 µs (3×; ~60-80% of real ticks carry an unchanged price). Equivalence suite `tests/test_position_hotpath.py` (4 checks: 3000-step random trade/tick oracle, staleness guard, skip observability, changing-price correctness). |
 | 2026-08-21c | Dispatcher (`stream.py`, `Mode.DISPATCHER` Redis relay) reliability hardening — wire protocol and callback signatures unchanged: ① `on_tick` only enqueues (hot path); serialization + publish run on a background thread, bounded queue (100k) drops oldest on overflow with a running counter; ② all publications go through `_publish`, which throttles warnings and never raises — a Redis outage can no longer propagate into the CTP callback chain; ③ the upstream listen loop reconnects on a fixed 5 s backoff and isolates per-message failures (`_handle_upstream`) so one bad order no longer kills the listener thread; ④ `order_key_map` is a bounded LRU (10k; evicted ids fall back to the pre-existing default index 0); ⑤ `send_order` returning empty no longer pollutes the map; ⑥ `UDDR` parse failures are logged (throttled) instead of silently swallowed; ⑦ added `close()` for best-effort thread shutdown. Suite `tests/test_dispatcher.py` (11 checks, FakeRedis injection, no real Redis needed). |

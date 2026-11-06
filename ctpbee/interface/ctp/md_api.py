@@ -23,6 +23,7 @@ class BeeMdApi(MdApi):
 
         self.reqid = 0
         self.app_signal = app_signal
+        self._api_created = False
         self.connect_status = False
         self.login_status = False
         self.subscribed = set()
@@ -163,6 +164,7 @@ class BeeMdApi(MdApi):
         if not self.connect_status:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcMdApi(str(path) + "\\Md")
+            self._api_created = True
             self.registerFront(info['md_address'])
             self.init()
         # If already connected, then login immediately.
@@ -204,5 +206,4 @@ class BeeMdApi(MdApi):
         """
         Close the connection.
         """
-        if self.connect_status:
-            self.exit()
+        close_native_api(self)

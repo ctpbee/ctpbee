@@ -25,12 +25,11 @@ class Recorder(object):
         self.active_orders = {}
         self.local_contract_price_mapping = {}
         self.app = app
+        self.__common_sig_name = []
+        self.__app_sig_name = []
         self.register_event()
         self.position_manager = LocalPositionManager(app=self.app)
         self.main_contract_mapping = defaultdict(list)
-
-        self.__common_sig_name = None
-        self.__app_sig_name = None
 
     @staticmethod
     def get_local_time():
@@ -71,6 +70,14 @@ class Recorder(object):
 
     def process_timer_event(self, event):
         [x.on_realtime() for x in self.app._extensions.values()]
+
+    def unregister_event(self):
+        for names, source in ((self.__common_sig_name, signal.common_signals),
+                              (self.__app_sig_name, self.app.app_signal)):
+            for name in names:
+                getattr(source, name + "_signal").disconnect(self.get_func(name))
+        self.__common_sig_name = []
+        self.__app_sig_name = []
 
     def process_init_event(self, event):
         """处理初始化完成事件"""

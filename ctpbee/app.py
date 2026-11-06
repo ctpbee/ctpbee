@@ -3,7 +3,7 @@ import os
 from datetime import datetime
 from inspect import ismethod
 from multiprocessing import Value
-from threading import Thread
+from threading import Event as ThreadEvent, Thread, current_thread
 from time import sleep
 from typing import Text
 
@@ -13,7 +13,7 @@ from ctpbee.config import Config
 from ctpbee.constant import ContractData, Event, Exchange, Mode
 from ctpbee.context import _app_context_ctx
 from ctpbee.exceptions import ConfigError
-from ctpbee.helpers import end_thread, find_package, graphic_pattern, refresh_query
+from ctpbee.helpers import find_package, graphic_pattern, refresh_query
 from ctpbee.interface import Interface
 from ctpbee.jsond import dumps
 from ctpbee.level import Action, CtpbeeApi
@@ -54,6 +54,15 @@ class CtpBee(object):
         TIMER_INTERVAL=1,  # 定时器触发间隔
         PATTERN="real",  # 实盘交易模式
         WAIT_INIT=60,  # 强制init时间
+        ASYNC_TICK_QUEUE_SIZE=100000,
+        ASYNC_EVENT_QUEUE_SIZE=10000,
+        ASYNC_BATCH_SIZE=1024,
+        ASYNC_CALLBACK_TIMEOUT=None,
+        ASYNC_SHUTDOWN_TIMEOUT=10,
+        ASYNC_REDIS_TIMEOUT=5,
+        ASYNC_RECONNECT_INTERVAL=5,
+        RELAY_SUBSCRIBER_INTERVAL=0.5,
+        RELAY_STARTUP_TIMEOUT=5,
     )
 
     config_class = Config
@@ -88,6 +97,10 @@ class CtpBee(object):
         self.name = name if name else "ctpbee"
         self.import_name = import_name
         self.engine_method = engine_method
+        self._async_engine = None
+        self._thread_stop = ThreadEvent()
+        self._stop_requested = False
+        self._console_registration = None
         if not refresh:
             raise ValueError("ctpbee required refresh=True since 1.7.0")
         self.refresh = refresh
@@ -99,8 +112,14 @@ class CtpBee(object):
 
         if engine_method == "thread":
             self.recorder = Recorder(self)
+        elif engine_method == "async":
+            import sys
+            if sys.version_info < (3, 7):
+                raise RuntimeError("async engine requires Python 3.7 or newer")
+            from ctpbee.async_engine import AsyncRecorder
+            self.recorder = AsyncRecorder(self)
         else:
-            raise TypeError("引擎参数错误,只支持 thread 和 async,请检查代码")
+            raise TypeError("仅支持 thread 和 async 引擎")
 
         """
         If no action is specified by default, use the default Action class
@@ -229,11 +248,20 @@ class CtpBee(object):
         根据当前配置文件下的信息载入行情api和交易api
         注意此函数同时会根据构造函数中的refresh参数决定开启定时线程, 向CtpBee里面提供定时查询账户持仓功能
         """
+        self._poll_console()
+        if self._stop_requested:
+            return
         show_me = graphic_pattern(__version__, self.engine_method)
         if logout:
             print(show_me)
+        self.recorder.register_event()
         self.init_interface()
-        if self.config["PATTERN"] == "real" and self.r is None:
+        self._poll_console()
+        if self._stop_requested:
+            return
+        if self.config["PATTERN"] == "real" and (self.r is None or not self.r.is_alive()):
+            self.r_flag = True
+            self._thread_stop.clear()
             self.r = Thread(
                 target=refresh_query,
                 args=(
@@ -288,6 +316,8 @@ class CtpBee(object):
 
           debug(bool): 是否开启调试模式 ----> 等待完成
         """
+        if self.engine_method == "async":
+            return self.start_async(log_output=log_output, debug=debug)
         if self.config.get("PATTERN") == "real":
             if self.work_mode == Mode.DISPATCHER:
                 dispatcher = Dispatcher(name="ctpbee_dispatcher", app=self)
@@ -304,6 +334,120 @@ class CtpBee(object):
             return self._start_looper()
         else:
             raise ValueError("错误的参数, 仅仅支持")
+
+    async def start_async(self, log_output=False, debug=False):
+        """Start on the running loop; await app.start() is an alias in async mode."""
+        if self.engine_method != "async":
+            raise RuntimeError("start_async requires engine_method='async'")
+        from ctpbee.async_engine import AsyncEngine
+        if self._async_engine is None:
+            self._async_engine = AsyncEngine(self)
+        engine = self._async_engine
+        if debug:
+            engine.loop.set_debug(True)
+        try:
+            await engine.start()
+            if self._stop_requested:
+                engine.request_stop()
+            if log_output or self.config.get("LOG_OUTPUT"):
+                print(graphic_pattern(__version__, self.engine_method))
+            if self.config.get("PATTERN") == "looper":
+                return await engine.replay()
+            return self
+        except BaseException:
+            try:
+                await engine.close()
+            except BaseException:
+                pass
+            raise
+
+    async def run_async(self, log_output=False, debug=False):
+        """Run until stop/cancellation; backtests return their completed trader."""
+        from ctpbee.lifecycle import console_shutdown
+        import asyncio
+        with console_shutdown(self.stop) as shutdown:
+            watcher = asyncio.ensure_future(shutdown.watch()) if shutdown.enabled else None
+            try:
+                result = await self.start_async(log_output=log_output, debug=debug)
+                if self.config.get("PATTERN") == "real":
+                    await self._async_engine.wait()
+                return result
+            finally:
+                try:
+                    await self.aclose()
+                finally:
+                    if watcher is not None:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+
+    def run(self, log_output=False, debug=False):
+        """Blocking console entry for either engine, with graceful Ctrl+C."""
+        if self.engine_method == "async":
+            import asyncio
+            return asyncio.run(self.run_async(log_output=log_output, debug=debug))
+        from ctpbee.lifecycle import console_shutdown
+        self._stop_requested = False
+        self._thread_stop.clear()
+        with console_shutdown(self.stop) as shutdown:
+            self._console_registration = shutdown
+            try:
+                result = self.start(log_output=log_output, debug=debug)
+                if self.config.get("PATTERN") == "real":
+                    # A finite timeout is required for Python to dispatch
+                    # Windows console signals while waiting on an Event.
+                    while True:
+                        shutdown.poll()
+                        if self._thread_stop.wait(0.1):
+                            break
+                        if self.r is not None and not self.r.is_alive():
+                            raise RuntimeError("account refresh thread stopped unexpectedly")
+                return result
+            finally:
+                try:
+                    if self.config.get("PATTERN") == "looper":
+                        self.stop()
+                        self.recorder.unregister_event()
+                    else:
+                        self.release()
+                finally:
+                    self._console_registration = None
+
+    def _poll_console(self):
+        if self._console_registration is not None:
+            self._console_registration.poll()
+
+    async def flush_async(self):
+        """Wait for accepted events and events generated by their callbacks."""
+        if self._async_engine is None:
+            raise RuntimeError("async engine has not started")
+        await self._async_engine.flush()
+
+    async def wait_async(self):
+        if self._async_engine is None:
+            raise RuntimeError("async engine has not started")
+        await self._async_engine.wait()
+
+    @property
+    def async_engine(self):
+        return self._async_engine
+
+    def stop(self):
+        """Request shutdown from ordinary code; console handlers defer here."""
+        self._stop_requested = True
+        self._thread_stop.set()
+        if self.engine_method == "async":
+            if self._async_engine is not None:
+                self._async_engine.request_stop()
+        else:
+            self.r_flag = False
+            self.p_flag = False
+            self.active = False
+
+    async def aclose(self):
+        if self.engine_method != "async":
+            raise RuntimeError("aclose requires engine_method='async'")
+        if self._async_engine is not None:
+            await self._async_engine.close()
 
     def get_result(self, report: bool = False, **kwargs):
         """
@@ -388,7 +532,10 @@ class CtpBee(object):
             self.trader.account.add_contract(contract)
             self.recorder.contracts[contract.local_symbol] = contract
         flag = False
-        while True:
+        while not self._stop_requested:
+            self._poll_console()
+            if self._stop_requested:
+                break
             try:
                 if flag:
                     p = next(d)
@@ -500,6 +647,10 @@ class CtpBee(object):
         """
         重新载入接口
         """
+        if getattr(self, "engine_method", None) == "async":
+            if self._async_engine is None:
+                raise RuntimeError("async engine has not started")
+            return self._async_engine.reload()
         if self.market is not None:
             self.market.close()
         if self.trader is not None:
@@ -507,6 +658,7 @@ class CtpBee(object):
         # 清空处理队列
         sleep(3)
         self.market, self.trader = None, None
+        self._init_interface = False
         self._running()
 
     def add_tool(self, tool):
@@ -535,13 +687,35 @@ class CtpBee(object):
         """
         释放账户,安全退出
         """
-        try:
-            if self.market is not None:
-                self.market.close()
-            if self.trader is not None:
-                self.trader.close()
-            self.market, self.trader = None, None
-            if self.r is not None:
-                end_thread(self.r)
-        except AttributeError:
-            pass
+        if self.engine_method == "async":
+            return self.aclose()
+        self.stop()
+        failure = None
+        if self.r is not None and self.r is not current_thread():
+            self.r.join(timeout=2)
+            if not self.r.is_alive():
+                self.r = None
+        for interface in (self.market, self.trader):
+            close = getattr(interface, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception as exc:
+                    failure = failure or exc
+        self.market = self.trader = None
+        self._init_interface = False
+        if self.r is not None and self.r is not current_thread():
+            self.r.join(timeout=2)
+            if self.r.is_alive():
+                failure = failure or RuntimeError("account refresh thread did not stop")
+            else:
+                self.r = None
+        for extension in list(self._extensions.values()):
+            if isinstance(extension, Dispatcher):
+                try:
+                    extension.close()
+                except Exception as exc:
+                    failure = failure or exc
+        self.recorder.unregister_event()
+        if failure is not None:
+            raise failure

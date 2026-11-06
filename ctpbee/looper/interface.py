@@ -140,6 +140,9 @@ class LocalLooper:
         return list(self.traded_order_mapping.values())
 
     def on_event(self, type, data):
+        if getattr(self.app, "engine_method", None) == "async":
+            self.app._async_engine.enqueue(Event(type=type, data=data))
+            return
         # 性能: 旧实现在【每根 bar/tick】上执行一次 import 语句 + f-string
         # + 两层属性查找(~0.1µs); bar/tick 信号对象在进程内不变, 预先在
         # 模块级解析成 dict。app_signal 分支保持原样的动态查找。
@@ -426,6 +429,10 @@ class LocalLooper:
             pass
         except AttributeError:
             pass
+        # Settlement above needs the previous timestamp. Matching and strategy
+        # callbacks below need this row's timestamp, including on the first row.
+        self.datetime = entity.datetime
+        self.date = trade_day_of(entity.datetime)
         self.data_entity = entity
         # 品种字母键经记忆表(见 _alpha_of 注释), 逐值与旧的
         # "".join(filter(str.isalpha, sym.split(".")[0])) 相同
@@ -457,10 +464,8 @@ class LocalLooper:
                                                           self.pre_close_price[self.data_entity.local_symbol])
             self.on_event(EVENT_BAR, BarData(**entity))
 
-        self.date = trade_day_of(entity.datetime)
         # 穿过接口日期检查
         self.account.via_aisle()
-        self.datetime = entity.datetime
 
     def get_entity_from_alpha(self, alpha):
         return self.change_month_record.get(alpha)

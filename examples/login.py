@@ -53,4 +53,4 @@ if __name__ == "__main__":
     example = Main("ag2606", "ag2606")
     app.config.from_json("config.json")
     app.add_extension(example)
-    app.start(log_output=True)
+    app.run(log_output=True)

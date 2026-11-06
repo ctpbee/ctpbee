@@ -3,7 +3,7 @@ from blinker import NamedSignal
 import ctpbee.signals
 from ctpbee.helpers import build_tick_datetime
 from .lib import *
-from ..func import get_folder_path
+from ..func import get_folder_path, close_native_api
 
 # 性能(2026-10-10): 与 ctp/md_api.py 同步 —— tick 信号为模块级单例,
 # 预绑定省去每个 tick 的 f-string + 两层属性查找
@@ -19,6 +19,7 @@ class MMdApi(MiniMdApi):
         self.gateway_name = "ctp_mini"
         self.reqid = 0
         self.app_signal = app_signal
+        self._api_created = False
         self.connect_status = False
         self.login_status = False
         self.subscribed = set()
@@ -154,6 +155,7 @@ class MMdApi(MiniMdApi):
         if not self.connect_status:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcMdApi(str(path) + "\\Md")
+            self._api_created = True
 
             self.registerFront(address)
             self.init()
@@ -190,5 +192,4 @@ class MMdApi(MiniMdApi):
         """
         Close the connection.
         """
-        if self.connect_status:
-            self.exit()
+        close_native_api(self)

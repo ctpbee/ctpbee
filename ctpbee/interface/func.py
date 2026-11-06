@@ -33,6 +33,7 @@ def get_folder_path(folder_name: str):
 
 class LoginRequired:
     def __init__(self):
+        self._api_created = False
         self.connect_required = False
         self.login_required = False
         self.position_required = False
@@ -46,3 +47,18 @@ class LoginRequired:
 
     def connect(self):
         raise NotImplemented
+
+
+def close_native_api(api):
+    """Release owned CTP resources even before login or after disconnect."""
+    if not getattr(api, "_api_created", False):
+        return
+    api._api_created = False
+    try:
+        api.exit()
+    except BaseException:
+        api._api_created = True
+        raise
+    for name in ("connect_status", "login_status", "connect_required", "login_required"):
+        if hasattr(api, name):
+            setattr(api, name, False)

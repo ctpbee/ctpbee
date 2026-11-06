@@ -89,6 +89,30 @@ def ref_old_last_bar(self):
                 return nx
 
 
+def ref_complete_last_bar(self):
+    """Slow oracle with 2026-11-06's intentional replay-completeness fix.
+
+    Retain the linear scan and per-row import to independently check the
+    optimized path, but remove exhausted sources without losing their tail.
+    The untouched legacy oracle above still measures import-cache equivalence.
+    """
+    if not self.the_buffer:
+        raise StopIteration
+    earliest = min(value.datetime for value in self.the_buffer.values())
+    for key, current in self.the_buffer.items():
+        if current.datetime == earliest:
+            try:
+                self.the_buffer[key] = next(self.inner_data[key])
+            except StopIteration:
+                del self.the_buffer[key]
+                del self.inner_data[key]
+            try:
+                from data_api import Tick, Kline
+            except ImportError:
+                return current
+            return current.to_bumblebee() if isinstance(current, (Tick, Kline)) else current
+
+
 def outcome(fn, timing):
     """执行并返回 ('ok', value) 或 ('exc', 异常类型名, 异常消息)。"""
     try:
@@ -510,8 +534,8 @@ def _run_e2e(tag):
         def on_bar(self, bar: BarData) -> None:
             self.i = getattr(self, "i", -1) + 1
             i = self.i
-            # 第一根 bar 上发单会撞上 LocalLooper.datetime 尚未赋值的既有边界,
-            # 因此留出若干根 bar 再开始交易(与本次优化无关)
+            # Warm up before trading; first-row orders have their own dedicated
+            # regression in test_review_20261106.py.
             if i < 300:
                 return
             if i % 300 == 0:
@@ -565,6 +589,7 @@ def _run_e2e(tag):
                                                           key=lambda kv: str(kv[0]))}),
         "trades": trades,
         "final_balance": trader.account.balance,
+        "bar_count": app.get_extension(f"t_{tag}").i + 1,
     }
     app.release()
     return payload
@@ -574,13 +599,13 @@ _reset_probe()
 _TRADE_DAY_MEMO.clear()
 new_run = _run_e2e("new")
 
-# 把两处实现换回优化前的版本再跑一遍(相同输入, 相同预期)
+# Compare against the slow oracle with the intentional completeness fix.
 _reset_probe()
 _TRADE_DAY_MEMO.clear()
 _real_trade_day_of = looper_mod.trade_day_of
 _real_last_bar = VessData.last_bar
 looper_mod.trade_day_of = ref_old_trade_day_of
-VessData.last_bar = property(ref_old_last_bar)
+VessData.last_bar = property(ref_complete_last_bar)
 try:
     old_run = _run_e2e("old")
 finally:
@@ -605,6 +630,10 @@ check("H4 端到端回测确实交易过、确实结算过(差分不是空跑)",
       len(new_run["trades"]) > 30 and len(new_run["daily_life"]) >= 5
       and new_run["final_balance"] != 1_000_000,
       f"{len(new_run['trades'])} 笔成交 / {len(new_run['daily_life'])} 个结算日")
+expected_count = sum(len(rows) for _, _, rows in _e2e_rows()[1])
+check("H5 多合约完整回放全部输入, 不因某一数据源结束而提前截断",
+      new_run["bar_count"] == old_run["bar_count"] == expected_count,
+      f"{new_run['bar_count']}/{expected_count} bars")
 
 print()
 failed = [r for r in results if not r[1]]

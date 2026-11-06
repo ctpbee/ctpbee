@@ -293,20 +293,27 @@ def refresh_query(app, signals, refresh):
 
     while True:
         now = datetime.now()
-        if refresh and (now - p).seconds >= app.config['REFRESH_INTERVAL']:
-            app.trader.query_account()
+        if not app.r_flag:
+            break
+        trader = app.trader
+        if refresh and trader is not None and (now - p).total_seconds() >= app.config['REFRESH_INTERVAL']:
+            trader.query_account()
             p = now
-            if app.trader.ready and not app.trader.init_local:
-                app.trader.on_event(type=EVENT_INIT_FINISHED, data={})
-                app.trader.on_event(type=EVENT_LOG, data="交易接口初始化完成")
-                app.trader.init_local = True
-        if signals is not None and (now - c).seconds >= app.config['TIMER_INTERVAL']:
+            if getattr(trader, "ready", False) and not getattr(trader, "init_local", False):
+                trader.on_event(type=EVENT_INIT_FINISHED, data={})
+                trader.on_event(type=EVENT_LOG, data="交易接口初始化完成")
+                trader.init_local = True
+        if signals is not None and (now - c).total_seconds() >= app.config['TIMER_INTERVAL']:
             event = Event(type=EVENT_TIMER)
             signals.timer_signal.send(event)
             c = now
         if not app.r_flag:
             break
-        sleep(0.1)
+        stop_event = getattr(app, "_thread_stop", None)
+        if stop_event is not None:
+            stop_event.wait(0.1)
+        else:
+            sleep(0.1)
 
 
 def call(func):
