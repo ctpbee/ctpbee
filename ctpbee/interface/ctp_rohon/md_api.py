@@ -110,6 +110,7 @@ class RHMdApi(RohonMdApi):
             exchange=exchange,
             datetime=datetimed,
             name=symbol_name_map.get(symbol, "None"),
+            trading_day=str(data.get("TradingDay", "") or ""),
             volume=data["Volume"],
             last_price=data["LastPrice"],
             limit_up=data["UpperLimitPrice"],
@@ -159,7 +160,7 @@ class RHMdApi(RohonMdApi):
         # If not connected, then start connection first.
         if not self.connect_status:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcMdApi(str(path) + "\\Md")
+            self.createFtdcMdApi(os.path.join(str(path), "Md"))
             self._api_created = True
             self.registerFront(info['md_address'])
             self.init()

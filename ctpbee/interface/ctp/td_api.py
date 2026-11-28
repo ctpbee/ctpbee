@@ -74,6 +74,7 @@ class BeeTdApi(TdApi, LoginRequired):
     def onFrontConnected(self):
         """"""
         self.connect_status = True
+        self.connect_required = True
         self.on_event(type=EVENT_LOG, data="交易连接成功")
 
         if self.auth_code:
@@ -174,8 +175,8 @@ class BeeTdApi(TdApi, LoginRequired):
                     gateway_name=self.gateway_name
                 )
                 self.positions[key] = position
-            # For SHFE position data update
-            if position.exchange == Exchange.SHFE:
+            # For SHFE/INE position data update
+            if position.exchange in (Exchange.SHFE, Exchange.INE):
                 if data["YdPosition"] and not data["TodayPosition"]:
                     # position.yd_volume = data["Position"]
                     position.__set_hole__("yd_volume", data["Position"])
@@ -278,11 +279,11 @@ class BeeTdApi(TdApi, LoginRequired):
         product = PRODUCT_CTP2VT.get(data["ProductClass"], None)
         try:
             end_delivery_date = datetime.strptime(
-                data["EndDelivDate"], "%Y%m%d"),
+                data["EndDelivDate"], "%Y%m%d")
             start_delivery_date = datetime.strptime(
-                data["StartDelivDate"], "%Y%m%d"),
-            open_date = datetime.strptime(data['OpenDate'], "%Y%m%d"),
-            is_trading = bool(data["IsTrading"]),
+                data["StartDelivDate"], "%Y%m%d")
+            open_date = datetime.strptime(data['OpenDate'], "%Y%m%d")
+            is_trading = bool(data["IsTrading"])
             create_date = datetime.strptime(data['CreateDate'], "%Y%m%d")
         except ValueError:
             end_delivery_date = None
@@ -296,12 +297,12 @@ class BeeTdApi(TdApi, LoginRequired):
         try:
             # For option only
             if product == Product.OPTION:
-                option_underlying = data["UnderlyingInstrID"],
+                option_underlying = data["UnderlyingInstrID"]
                 option_type = OPTIONTYPE_CTP2VT.get(
-                    data["OptionsType"], None),
-                option_strike = data["StrikePrice"],
+                    data["OptionsType"], None)
+                option_strike = data["StrikePrice"]
                 option_expiry = datetime.strptime(
-                    data["ExpireDate"], "%Y%m%d"),
+                    data["ExpireDate"], "%Y%m%d")
             else:
                 option_strike: float = 0
                 option_underlying: str = ""
@@ -373,8 +374,9 @@ class BeeTdApi(TdApi, LoginRequired):
         frontid = data["FrontID"]
         sessionid = data["SessionID"]
         order_ref = data["OrderRef"]
-        if int(order_ref) > self.order_ref:
-            self.order_ref = int(order_ref) + 1
+        order_ref_str = str(order_ref).strip()
+        if order_ref_str.isdigit() and int(order_ref_str) > self.order_ref:
+            self.order_ref = int(order_ref_str) + 1
         order_id = f"{frontid}_{sessionid}_{order_ref}"
         if data['OrderPriceType'] in ORDERTYPE_VT2CTP.values():
             ordertype = ORDERTYPE_CTP2VT[data["OrderPriceType"]]
@@ -414,8 +416,8 @@ class BeeTdApi(TdApi, LoginRequired):
             self.trade_data.append(data)
             return
 
-        order_id = self.sysid_orderid_map[data["OrderSysID"]]
-        is_local = order_id in self.local_order_id
+        order_id = self.sysid_orderid_map.get(data["OrderSysID"], "")
+        is_local = bool(order_id) and order_id in self.local_order_id
 
         trade = TradeData(
             symbol=symbol,
@@ -540,7 +542,7 @@ class BeeTdApi(TdApi, LoginRequired):
             "ActionFlag": THOST_FTDC_AF_Delete,
             "BrokerID": self.brokerid,
             "InvestorID": self.userid,
-            "ExchangeID": req.exchange.value
+            "ExchangeID": req.exchange.value if isinstance(req.exchange, Exchange) else req.exchange
         }
 
         self.reqid += 1
@@ -558,7 +560,7 @@ class BeeTdApi(TdApi, LoginRequired):
         if not self.connect_required:
             path = get_folder_path(
                 self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcTraderApi(str(path) + "\\Td")
+            self.createFtdcTraderApi(os.path.join(str(path), "Td"))
             self._api_created = True
             self.subscribePrivateTopic(subscribe_info[0])
             self.subscribePublicTopic(subscribe_info[1])

@@ -130,8 +130,28 @@ class TagDict(PollenTag):
         if data is None: return
         tag_dataclass = self.proxy.default_tags[TAG_DATACLASS]
         cls_name = tag_dataclass.match_data_class(data)
+        field_types = {}
+        if cls_name is not None:
+            for base in reversed(cls_name.__mro__):
+                field_types.update(getattr(base, "__annotations__", {}))
         for k in list(data.keys()):
             key_ok = value_ok = False
+            val = data[k]
+            if cls_name is not None and isinstance(val, str) and k in field_types:
+                ann = field_types[k]
+                if isinstance(ann, type) and issubclass(ann, Enum):
+                    try:
+                        data[k] = ann(val)
+                    except ValueError:
+                        pass
+                    value_ok = True
+                elif ann is str:
+                    value_ok = True
+                elif ann is datetime:
+                    dt = self.proxy.default_tags[TAG_DATETIME].to_pollen(val)
+                    if dt is not None:
+                        data[k] = dt
+                    value_ok = True
             for tag in self.proxy.default_tags.values():
                 if not value_ok and tag.check(data[k]):
                     data[k] = tag.to_pollen(data[k])
@@ -221,15 +241,15 @@ class TagSet(PollenTag):
 
 class TagDatetime(PollenTag):
     tag = TAG_DATETIME
-    patternForTimef = r'\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}.\d+'
-    patternForTime = r'\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}'
+    patternForTimef = r'^\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}\.\d+$'
+    patternForTime = r'^\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}$'
 
     def check(self, data):
         return isinstance(data, datetime)
 
     def to_json(self, data):
         if data is None: return
-        if data.microsecond != 500000:
+        if data.microsecond == 0:
             time_str = datetime.strftime(data, '%Y-%m-%d %H:%M:%S')
         else:
             time_str = datetime.strftime(data, '%Y-%m-%d %H:%M:%S.%f')

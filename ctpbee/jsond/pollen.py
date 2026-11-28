@@ -96,6 +96,8 @@ class ProxyPollen(Mether):
         if not isinstance(enums, list): raise TypeError("[^^]enums must list")
         for e in enums:
             for _, v in e.__members__.items():
+                if v.value == "":
+                    continue
                 self.enum_store[v.value] = v
 
     @classmethod

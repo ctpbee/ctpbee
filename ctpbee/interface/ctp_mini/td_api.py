@@ -1,3 +1,6 @@
+import os
+from collections import defaultdict
+
 from .lib import *
 from ..func import get_folder_path, LoginRequired, close_native_api
 
@@ -28,6 +31,7 @@ class MTdApi(MiniTdApi, LoginRequired):
         self.trade_data = []
         self.positions = {}
         self.sysid_orderid_map = {}
+        self.open_cost_dict = defaultdict(dict)
         self.local_order_id = []
 
         self.position_instrument_mapping = dict()
@@ -43,6 +47,7 @@ class MTdApi(MiniTdApi, LoginRequired):
 
     def onFrontConnected(self):
         """"""
+        self.connect_required = True
         self.on_event(EVENT_LOG, "交易服务器连接成功")
 
         if self.auth_code:
@@ -53,6 +58,7 @@ class MTdApi(MiniTdApi, LoginRequired):
     def onFrontDisconnected(self, reason: int):
         """"""
         self.connect_required = False
+        self.login_required = False
         self.on_event(EVENT_LOG, f"交易服务器连接断开，原因{reason}")
 
     def onRspAuthenticate(self, data: dict, error: dict, reqid: int, last: bool):
@@ -132,8 +138,8 @@ class MTdApi(MiniTdApi, LoginRequired):
                     gateway_name=self.gateway_name
                 )
                 self.positions[key] = position
-            # For SHFE position data update
-            if position.exchange == Exchange.SHFE:
+            # For SHFE/INE position data update
+            if position.exchange in (Exchange.SHFE, Exchange.INE):
                 if data["YdPosition"] and not data["TodayPosition"]:
                     # position.yd_volume = data["Position"]
                     position.__set_hole__("yd_volume", data["Position"])
@@ -315,6 +321,7 @@ class MTdApi(MiniTdApi, LoginRequired):
             volume=data["VolumeTotalOriginal"],
             traded=data["VolumeTraded"],
             status=STATUS_MINI2VT[data["OrderStatus"]],
+            time=data["InsertTime"],
             datetime=dt,
             gateway_name=self.gateway_name
         )
@@ -331,8 +338,8 @@ class MTdApi(MiniTdApi, LoginRequired):
             self.trade_data.append(data)
             return
 
-        order_id = self.sysid_orderid_map[data["OrderSysID"]]
-        is_local = order_id in self.local_order_id
+        order_id = self.sysid_orderid_map.get(data["OrderSysID"], "")
+        is_local = bool(order_id) and order_id in self.local_order_id
         timestamp = f"{data['TradeDate']} {data['TradeTime']}"
         dt = datetime.strptime(timestamp, "%Y%m%d %H:%M:%S")
         dt = CHINA_TZ.localize(dt)
@@ -347,6 +354,7 @@ class MTdApi(MiniTdApi, LoginRequired):
             offset=OFFSET_MINI2VT[data["OffsetFlag"]],
             price=data["Price"],
             volume=data["Volume"],
+            time=data["TradeTime"],
             datetime=dt,
             gateway_name=self.gateway_name
         )
@@ -371,7 +379,7 @@ class MTdApi(MiniTdApi, LoginRequired):
 
         if not self.connect_required:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcTraderApi(str(path) + "\\Td")
+            self.createFtdcTraderApi(os.path.join(str(path), "Td"))
             self._api_created = True
 
             self.subscribePrivateTopic(0)
@@ -424,7 +432,7 @@ class MTdApi(MiniTdApi, LoginRequired):
 
         mini_req = {
             "InstrumentID": req.symbol,
-            "ExchangeID": req.exchange.value,
+            "ExchangeID": req.exchange.value if isinstance(req.exchange, Exchange) else req.exchange,
             "LimitPrice": req.price,
             "VolumeTotalOriginal": int(req.volume),
             "OrderPriceType": ORDERTYPE_VT2MINI.get(req.type, ""),
@@ -468,7 +476,7 @@ class MTdApi(MiniTdApi, LoginRequired):
 
         mini_req = {
             "InstrumentID": req.symbol,
-            "ExchangeID": req.exchange.value,
+            "ExchangeID": req.exchange.value if isinstance(req.exchange, Exchange) else req.exchange,
             "OrderRef": order_ref,
             "FrontID": int(frontid),
             "SessionID": int(sessionid),

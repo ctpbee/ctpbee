@@ -29,6 +29,19 @@ from ctpbee.constant import PositionData, Offset, Direction, OrderRequest, Order
     Exchange, TickData, EXCHANGE_MAPPING, BarData
 
 
+def _normalize_exchange(exchange):
+    """将交易所代码字符串/枚举规范化为 Exchange 枚举(未知代码原样保留)。"""
+    if isinstance(exchange, Exchange):
+        return exchange
+    return EXCHANGE_MAPPING.get(exchange) or EXCHANGE_MAPPING.get(str(exchange).upper(), exchange)
+
+
+def _is_today_exchange(exchange) -> bool:
+    """判断是否为区分平今/平昨的交易所(上期所 SHFE / 上期能源 INE)。"""
+    code = getattr(exchange, "value", exchange)
+    return code in (Exchange.SHFE.value, Exchange.INE.value)
+
+
 class LocalVariable:
     def __init__(self, data):
 
@@ -112,8 +125,8 @@ class PositionHolding:
                 self.short_yd -= trade.volume
             # 平仓
             elif trade.offset == Offset.CLOSE:
-                # 上期所等同于平昨
-                if self.exchange == Exchange.SHFE:
+                # 上期所/能源中心等同于平昨
+                if _is_today_exchange(self.exchange):
                     self.short_yd -= trade.volume
                 # 非上期所，优先平今
                 else:
@@ -135,8 +148,8 @@ class PositionHolding:
                 self.long_yd -= trade.volume
             # 平仓
             elif trade.offset == Offset.CLOSE:
-                # 上期所等同于平昨
-                if self.exchange == Exchange.SHFE:
+                # 上期所/能源中心等同于平昨
+                if _is_today_exchange(self.exchange):
                     self.long_yd -= trade.volume
                 # 非上期所，优先平今
                 else:
@@ -326,7 +339,8 @@ class PositionHolding:
 
             if yd_available:
                 req_yd = copy(req)
-                if self.exchange == Exchange.SHFE:
+                req_yd.volume = min(req.volume, yd_available)
+                if _is_today_exchange(self.exchange):
                     req_yd.offset = Offset.CLOSEYESTERDAY
                 else:
                     req_yd.offset = Offset.CLOSE
@@ -404,7 +418,7 @@ class PositionHolding:
             return PositionData(
                 symbol=self.symbol,
                 volume=self.long_pos,
-                exchange=EXCHANGE_MAPPING[self.exchange],
+                exchange=_normalize_exchange(self.exchange),
                 direction=direction,
                 pnl=self.long_pnl,
                 price=self.long_price,
@@ -417,7 +431,7 @@ class PositionHolding:
             return PositionData(
                 symbol=self.symbol,
                 volume=self.short_pos,
-                exchange=EXCHANGE_MAPPING[self.exchange],
+                exchange=_normalize_exchange(self.exchange),
                 direction=direction,
                 pnl=self.short_pnl,
                 price=self.short_price,
@@ -493,7 +507,7 @@ class LocalPositionManager(dict):
                                                      )
         if lock:
             return self[req.local_symbol].convert_order_request_lock(req)
-        elif req.exchange == Exchange.SHFE:
+        elif _is_today_exchange(req.exchange):
             return self[req.local_symbol].convert_order_request_shfe(req)
         else:
             return [req]
@@ -501,11 +515,9 @@ class LocalPositionManager(dict):
     def update_order(self, order):
         """ 更新order """
         if order.local_symbol not in self:
-
             self[order.local_symbol] = PositionHolding(order.local_symbol,
                                                        self.get_contract(order.local_symbol))
-        else:
-            self.get(order.local_symbol).update_order(order)
+        self.get(order.local_symbol).update_order(order)
 
     def get_contract(self, local_symbol):
         from ctpbee.app import CtpBee
@@ -588,7 +600,7 @@ class LocalPositionManager(dict):
             if x.long_pos != 0:
                 p = PositionData(
                     symbol=x.symbol,
-                    exchange=x.exchange,
+                    exchange=_normalize_exchange(x.exchange),
                     direction=Direction.LONG,
                     volume=x.long_pos,
                     frozen=x.long_pos_frozen,
@@ -602,7 +614,7 @@ class LocalPositionManager(dict):
             if x.short_pos != 0:
                 p = PositionData(
                     symbol=x.symbol,
-                    exchange=x.exchange,
+                    exchange=_normalize_exchange(x.exchange),
                     direction=Direction.SHORT,
                     volume=x.short_pos,
                     frozen=x.short_pos_frozen,

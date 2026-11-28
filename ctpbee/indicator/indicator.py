@@ -216,7 +216,7 @@ def ewma_vectorized_2d(
 
     out_view = out
     if axis < 0:
-        axis = data.ndim - int(axis)
+        axis = data.ndim + int(axis)
 
     if axis == 0:
         data = data.T
@@ -269,15 +269,9 @@ def ewma(data, period, row_size=None, dtype=None, order="C", out=None):
         EWMA数组
     """
     data = np.asarray(data)
-    alpha = 1.0 - 2.0 / (1.0 + period)
-
-    # 当alpha=0.0时，EWMA等于原始数据，直接返回
-    if alpha == 0.0:
-        if out is None:
-            return data.astype(dtype, copy=True)
-        else:
-            out[:] = data.astype(dtype, copy=False)
-            return out
+    if period <= 0:
+        raise ValueError("period must be positive")
+    alpha = 2.0 / (1.0 + period)
 
     if dtype is None:
         if data.dtype == np.float32:
@@ -286,6 +280,14 @@ def ewma(data, period, row_size=None, dtype=None, order="C", out=None):
             dtype = np.float64
     else:
         dtype = np.dtype(dtype)
+
+    # 当 period <= 1 (alpha >= 1.0) 时，EWMA 等于原始数据，直接返回
+    if alpha >= 1.0:
+        if out is None:
+            return data.astype(dtype, copy=True)
+        else:
+            out[:] = data.astype(dtype, copy=False)
+            return out
 
     if row_size is not None:
         row_size = int(row_size)
@@ -312,8 +314,8 @@ def ewma(data, period, row_size=None, dtype=None, order="C", out=None):
         out_main_view = np.reshape(out[:-trailing_n], (row_n, row_size))
         data_main_view = np.reshape(data[:-trailing_n], (row_n, row_size))
     else:
-        out_main_view = out
-        data_main_view = data
+        out_main_view = np.reshape(out, (row_n, row_size))
+        data_main_view = np.reshape(data, (row_n, row_size))
 
     ewma_vectorized_2d(
         data_main_view,
@@ -430,26 +432,29 @@ def kdj(close, high, low, n=9, m1=3, m2=3):
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
     # 计算RSV
-    RSV = np.zeros_like(close)
-    for i in range(n, len(close)):
-        low_n = np.min(low[i - n : i])
-        high_n = np.max(high[i - n : i])
+    length = len(close)
+    RSV = np.zeros(length, dtype=float)
+    for i in range(n - 1, length):
+        low_n = np.min(low[i - n + 1 : i + 1])
+        high_n = np.max(high[i - n + 1 : i + 1])
         if high_n != low_n:
             RSV[i] = (close[i] - low_n) / (high_n - low_n) * 100
         else:
-            RSV[i] = 50
+            RSV[i] = 50.0
 
     # 计算K
-    K = np.zeros_like(RSV)
-    K[:n] = 50
-    for i in range(n, len(close)):
-        K[i] = K[i - 1] * (m1 - 1) / m1 + RSV[i] * 1 / m1
+    K = np.zeros(length, dtype=float)
+    K[: max(n - 1, 0)] = 50.0
+    for i in range(n - 1, length):
+        prev_k = 50.0 if i == 0 else K[i - 1]
+        K[i] = prev_k * (m1 - 1) / m1 + RSV[i] * 1 / m1
 
     # 计算D
-    D = np.zeros_like(K)
-    D[:n] = 50
-    for i in range(n, len(close)):
-        D[i] = D[i - 1] * (m2 - 1) / m2 + K[i] * 1 / m2
+    D = np.zeros(length, dtype=float)
+    D[: max(n - 1, 0)] = 50.0
+    for i in range(n - 1, length):
+        prev_d = 50.0 if i == 0 else D[i - 1]
+        D[i] = prev_d * (m2 - 1) / m2 + K[i] * 1 / m2
 
     # 计算J
     J = 3 * K - 2 * D
@@ -472,14 +477,14 @@ def stochastic(close, high, low, k_period=14, d_period=3):
     """
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
-    K = np.zeros_like(close)
-    for i in range(k_period, len(close)):
-        low_k = np.min(low[i - k_period : i])
-        high_k = np.max(high[i - k_period : i])
+    K = np.zeros(len(close), dtype=float)
+    for i in range(k_period - 1, len(close)):
+        low_k = np.min(low[i - k_period + 1 : i + 1])
+        high_k = np.max(high[i - k_period + 1 : i + 1])
         if high_k != low_k:
             K[i] = (close[i] - low_k) / (high_k - low_k) * 100
         else:
-            K[i] = 50
+            K[i] = 50.0
 
     D = sma(K, d_period)
 
@@ -600,15 +605,15 @@ def williams_r(close, high, low, period=14):
     """
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
-    wr = np.zeros_like(close) * np.nan
+    wr = np.full(len(close), np.nan, dtype=float)
 
-    for i in range(period, len(close)):
-        high_n = np.max(high[i - period : i])
-        low_n = np.min(low[i - period : i])
+    for i in range(period - 1, len(close)):
+        high_n = np.max(high[i - period + 1 : i + 1])
+        low_n = np.min(low[i - period + 1 : i + 1])
         if high_n != low_n:
             wr[i] = (high_n - close[i]) / (high_n - low_n) * -100
         else:
-            wr[i] = -50
+            wr[i] = -50.0
 
     return wr
 
@@ -687,13 +692,15 @@ def cci(close, high, low, period=20):
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
     n = len(close)
-    cci = np.zeros(n) * np.nan
+    cci = np.full(n, np.nan, dtype=float)
 
-    for i in range(period, n):
+    for i in range(period - 1, n):
         # 计算典型价格
         typical_price = (
-            high[i - period : i] + low[i - period : i] + close[i - period : i]
-        ) / 3
+            high[i - period + 1 : i + 1]
+            + low[i - period + 1 : i + 1]
+            + close[i - period + 1 : i + 1]
+        ) / 3.0
 
         # 计算简单移动平均
         sma_tp = np.mean(typical_price)
@@ -702,7 +709,7 @@ def cci(close, high, low, period=20):
         mean_dev = np.mean(np.abs(typical_price - sma_tp))
 
         if mean_dev == 0:
-            cci[i] = 0
+            cci[i] = 0.0
         else:
             cci[i] = (typical_price[-1] - sma_tp) / (0.015 * mean_dev)
 
@@ -723,44 +730,50 @@ def rvi(close, high, low, period=10):
     """
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
-    # 计算变动
+    close = np.asarray(close, dtype=float)
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    n = len(close)
+    rvi_arr = np.full(n, np.nan, dtype=float)
+    signal_arr = np.full(n, np.nan, dtype=float)
+    if n < period + 4:
+        return rvi_arr, signal_arr
+
+    # 计算收盘价变动与振幅
     diff_close = np.diff(close)
-    diff_high = np.diff(high)
-    diff_low = np.diff(low)
+    hl_range = (high - low)[1:]
 
-    # 计算分子和分母
-    numerator = (
-        diff_close[-period:]
-        + 2 * diff_close[-period - 1 : -1]
-        + 2 * diff_close[-period - 2 : -2]
-        + diff_close[-period - 3 : -3]
-    ) / 6
-    denominator = (
-        diff_high[-period:]
-        + 2 * diff_high[-period - 1 : -1]
-        + 2 * diff_high[-period - 2 : -2]
-        + diff_high[-period - 3 : -3]
-    ) / 6
-    denominator = (
-        denominator
-        - (
-            diff_low[-period:]
-            + 2 * diff_low[-period - 1 : -1]
-            + 2 * diff_low[-period - 2 : -2]
-            + diff_low[-period - 3 : -3]
-        )
-        / 6
-    )
+    # 4 周期对称加权分子和分母
+    num = (
+        diff_close[3:]
+        + 2.0 * diff_close[2:-1]
+        + 2.0 * diff_close[1:-2]
+        + diff_close[:-3]
+    ) / 6.0
+    den = (
+        hl_range[3:]
+        + 2.0 * hl_range[2:-1]
+        + 2.0 * hl_range[1:-2]
+        + hl_range[:-3]
+    ) / 6.0
 
-    # 处理除零情况
-    denominator[denominator == 0] = 0.0001
+    for k in range(period - 1, len(num)):
+        sum_den = np.sum(den[k - period + 1 : k + 1])
+        if sum_den == 0:
+            rvi_arr[k + 4] = 0.0
+        else:
+            rvi_arr[k + 4] = np.sum(num[k - period + 1 : k + 1]) / sum_den
 
-    rvi = np.sum(numerator) / np.sum(denominator)
+    # 4 周期对称加权信号线
+    for i in range(period + 6, n):
+        signal_arr[i] = (
+            rvi_arr[i]
+            + 2.0 * rvi_arr[i - 1]
+            + 2.0 * rvi_arr[i - 2]
+            + rvi_arr[i - 3]
+        ) / 6.0
 
-    # 计算信号线
-    signal = ewma(np.array([rvi]), period)[0]
-
-    return rvi, signal
+    return rvi_arr, signal_arr
 
 
 def mass_index(high, low, period1=9, period2=25):
@@ -778,7 +791,7 @@ def mass_index(high, low, period1=9, period2=25):
     assert len(high) == len(low), "输入数组长度必须相同"
 
     n = len(high)
-    mass = np.zeros(n) * np.nan
+    mass = np.full(n, np.nan, dtype=float)
 
     # 计算EMA1
     ema1 = ewma(high - low, period1)
@@ -790,8 +803,8 @@ def mass_index(high, low, period1=9, period2=25):
     ema_ratio = ema1 / ema2
 
     # 计算Mass Index
-    for i in range(period2, n):
-        mass[i] = np.sum(ema_ratio[i - period2 : i])
+    for i in range(period2 - 1, n):
+        mass[i] = np.sum(ema_ratio[i - period2 + 1 : i + 1])
 
     return mass
 
@@ -851,8 +864,8 @@ def vortex_indicator(high, low, close, period=14):
     assert len(high) == len(low) == len(close), "输入数组长度必须相同"
 
     n = len(close)
-    plus_vi = np.zeros(n) * np.nan
-    minus_vi = np.zeros(n) * np.nan
+    plus_vi = np.full(n, np.nan, dtype=float)
+    minus_vi = np.full(n, np.nan, dtype=float)
 
     # 计算真实波动幅度
     tr = np.zeros(n)
@@ -872,12 +885,12 @@ def vortex_indicator(high, low, close, period=14):
 
     # 计算+VI和-VI
     for i in range(period, n):
-        sum_tr = np.sum(tr[i - period : i])
+        sum_tr = np.sum(tr[i - period + 1 : i + 1])
         if sum_tr == 0:
-            plus_vi[i] = 0
-            minus_vi[i] = 0
+            plus_vi[i] = 0.0
+            minus_vi[i] = 0.0
         else:
-            plus_vi[i] = np.sum(plus_vm[i - period : i]) / sum_tr
-            minus_vi[i] = np.sum(minus_vm[i - period : i]) / sum_tr
+            plus_vi[i] = np.sum(plus_vm[i - period + 1 : i + 1]) / sum_tr
+            minus_vi[i] = np.sum(minus_vm[i - period + 1 : i + 1]) / sum_tr
 
     return plus_vi, minus_vi

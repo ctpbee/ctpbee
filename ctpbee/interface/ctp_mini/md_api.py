@@ -1,3 +1,4 @@
+import os
 from blinker import NamedSignal
 
 import ctpbee.signals
@@ -44,6 +45,7 @@ class MMdApi(MiniMdApi):
         """
         Callback when front server is connected.
         """
+        self.connect_status = True
         self.on_event(EVENT_LOG, "行情服务器连接成功")
         self.login()
 
@@ -51,6 +53,7 @@ class MMdApi(MiniMdApi):
         """
         Callback when front server is disconnected.
         """
+        self.connect_status = False
         self.login_status = False
         self.on_event(EVENT_LOG, f"行情服务器连接断开，原因{reason}")
 
@@ -105,6 +108,7 @@ class MMdApi(MiniMdApi):
             exchange=exchange,
             datetime=datetimed,
             name=symbol_name_map.get(symbol, "None"),
+            trading_day=str(data.get("TradingDay", "") or ""),
             volume=data["Volume"],
             last_price=data["LastPrice"],
             limit_up=data["UpperLimitPrice"],
@@ -154,7 +158,7 @@ class MMdApi(MiniMdApi):
         # If not connected, then start connection first.
         if not self.connect_status:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcMdApi(str(path) + "\\Md")
+            self.createFtdcMdApi(os.path.join(str(path), "Md"))
             self._api_created = True
 
             self.registerFront(address)
@@ -186,6 +190,17 @@ class MMdApi(MiniMdApi):
         if self.login_status and symbol not in self.subscribed:
             result = self.subscribeMarketData(symbol)
         self.subscribed.add(symbol)
+        return result
+
+    def unsubscribe(self, symbol):
+        """
+        Unsubscribe tick data update.
+        """
+        result = None
+        if self.login_status and symbol in self.subscribed:
+            result = self.unSubscribeMarketData(symbol)
+        if symbol in self.subscribed:
+            self.subscribed.remove(symbol)
         return result
 
     def close(self):
