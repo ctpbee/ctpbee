@@ -44,7 +44,7 @@ C++ CTP callbacks (interface/<broker>/md_api.py, td_api.py)
 | `signals.py` | blinker signals; common (tick/bar/timer) vs per-app |
 | `helpers.py` | `call` decorator (event → extension dispatch), shared utilities, `build_tick_datetime` |
 | `func.py` | `Hickey` 7×24 process manager (`auth_time` session gating; hive_recorder shifts open times by −300 s), legacy `get_current_trade_day` (hive uses its own calendar) |
-| `date.py` | Hardcoded `trade_dates` list (1990 → **2026-12-31**, see risks) |
+| `date.py` | `trade_dates` list (1990 → **2027-12-31**), O(1) membership/index and shared session calendar; 2027 is rule-derived pending annual exchange notices |
 
 ## Hot-path optimization (2026-08-21, this branch)
 
@@ -151,7 +151,7 @@ old code, asserting identical `daily_life`, identical trade blotter (uuid order
 ids excluded) and identical final balance.
 
 Known pre-existing calendar edges the suite locks instead of fixing: a night
-bar on the last calendar day (`2026-12-31`) raises `IndexError`, and a
+bar on the last covered calendar day (now `2027-12-31`) raises `IndexError`, and a
 non-trading day whose predecessor is also non-trading raises `ValueError`.
 The first-bar order `AttributeError` was fixed on 2026-11-06: settlement sees
 the previous timestamp, then matching and strategy callbacks see the current
@@ -215,11 +215,17 @@ flag pairing and also protects exact multi-producer eviction counts.
   Beijing-time host. Same class of assumption exists in hive-side code.
 - **CTP "no price" sentinels pass through raw** (bid/ask ≈ DBL_MAX on
   limit-locked markets) — normalize downstream if a consumer cares.
-- **`date.py` calendar expires 2026-12-31**: after that date the recorder's
+- **`date.py` calendar expires 2027-12-31**: after that date the recorder's
   `_is_trading_time`, `update_trading_date.py`, and the `TradingCalendar`
   fallback silently stop recognizing trading days. Replace the calendar source
   (hft `trading_date` table is the intended single source of truth) or bump
-  the list before 2027.
+  the list before 2028. The 243 dates for 2027 follow the official State Council
+  holidays and exchange weekday rules; annual 2027 exchange notices were not
+  available in the 2026-11-17 review and must still be reconciled. See
+  `docs/trading-calendar-2027.md`. Never add weekend makeup workdays as day
+  sessions. Calendar eligibility for night-capable products requires an open
+  next weekday (Friday uses Monday); holiday eves and their following early
+  mornings are closed. Preserve the original 8800-date prefix through 2026.
 - **Replay completeness changed on 2026-11-06**: `VessData` now delivers every
   source's final row and continues other sources until all are exhausted.
   Earlier versions stopped the whole replay at the first exhausted source.
@@ -236,7 +242,7 @@ flag pairing and also protects exact multi-producer eviction counts.
   outcome.
 - **`trade_dates` lookups must go through `date.is_trade_date` /
   `date.trade_date_index`**, not `x in trade_dates` / `trade_dates.index(x)`:
-  the list has 8800 entries and any per-tick linear scan shows up immediately in
+  the list has 9043 entries (preserving the 8800-entry 1990–2026 prefix) and any per-tick linear scan shows up immediately in
   profiles.
 - **Per-bar / per-tick code may only use APIs available in the oldest
   interpreter `setup.py` claims (3.6 — it even installs the `dataclasses`
@@ -271,8 +277,9 @@ real Redis): `python tests/<name>.py` exits non-zero on failure.
 | `test_review_regressions.py` | 8 | SIGINT under Event.wait's lock, deferred stop callbacks and latch reset, concurrent runners exiting out of order, signal fan-out, native local order-ID routing across all gateways, cancel index updates, dotted and numeric bare IDs |
 | `test_relay_subscribers.py` | 22 | thread/async relay admission by market-channel subscriptions, idle dropping without Redis hot-path calls, disconnect/backlog discard and fresh-only reconnect, publish receiver counts, Redis failure/recovery, independent order forwarding, concurrent producer/disconnect, background worker shutdown, cancellation, interval validation, both stale-response interleavings and backlog disposal outside the callback lock |
 | `test_relay_startup.py` | 14 | thread/async dispatcher PING, NUMSUB and order SUBSCRIBE acknowledgement before native initialization; connection/permission/ack timeout failures on both start and run entries, cleanup/cancellation, reuse of the confirmed subscription, console stop before account connect, API mode skipping Redis |
+| `test_trading_calendar_2027.py` | 21 | unchanged historical prefix hash; every 2026/2027 date, month counts, weekends/makeup closures, 18 weekday holidays, bidirectional holiday/year transitions and bounds, preholiday nights, first-day recovery, Friday/Saturday attribution, all valid 2027 night mappings, process margins, custom windows and run_forever integration |
 
-330 checks in total across the 19 suites. The perf-equivalence replay now
+351 checks in total across the 20 suites. The perf-equivalence replay now
 expects the complete input, including final rows (2026-11-06 correction).
 
 Behavioral quirks locked by characterization (see suite comments):
@@ -288,6 +295,7 @@ self-consistent — fixed (see changelog 2026-08-21g).
 
 | Date | Change |
 |---|---|
+| 2026-11-17 | Append 243 rule-derived 2027 trading dates (Jan 4–Dec 31), retaining the original 8800-date prefix exactly and validating all 2026 dates against the exchange notice. Sources: published 2027 State Council holidays plus exchange weekday/holiday rules; annual exchange-specific 2027 notices still require review. Weekend makeup workdays stay closed. Shared session eligibility fixes holiday-eve night/early-morning admission; Friday nights and Saturday early mornings remain valid, including run_forever. Existing process margins and looper attribution semantics remain. Negative get_day_from offsets no longer wrap from the oldest date into the newest year. Added 21 calendar/session checks; all 351 checks across 20 suites pass. See docs/trading-calendar-2027.md. |
 | 2026-11-06h | Dispatcher startup now validates Redis PING, tick NUMSUB and an acknowledged order SUBSCRIBE before connecting native accounts; failed checks close resources and report endpoint/cause. Only Mode.DISPATCHER requires this; Mode.API skips Redis. Reuse the confirmed subscription, poll reads with finite waits for clean stop and old-client idle compatibility, disable implicit sync command retries and configure socket timeouts. Async startup has an overall timeout, preserves cancellation and closes both resources on failure. Console polling precedes native thread initialization. Fixed review findings: positive async publish replies cannot reopen a disconnected gate, stale positive NUMSUB replies are rejected by state generation, and thread backlog disposal runs outside the callback lock after swapping queues. Original review probes now show zero queued ticks with zero subscribers and callback wait about 0.01 ms instead of 41.84 ms. Added 14 startup checks plus 3 concurrency regressions; all 330 checks across 19 suites pass. |
 | 2026-11-06g | Thread and async market relays now admit ticks only while `PUBSUB NUMSUB TICK_KERNEL` reports direct subscribers. Background checks default to 0.5 s (`RELAY_SUBSCRIBER_INTERVAL`); tick callbacks never query Redis. Zero publish receivers, failed checks/publishes and shutdown disable admission and discard pending relay ticks. Thread admission and clearing share a short lock; async monitoring is an owner-loop task. Existing local clients use SUBSCRIBE; pattern-only subscriptions are not counted. Order forwarding and local recorder/strategy processing remain independent. Added 19 offline subscriber lifecycle/error/concurrency checks and extended async engine integration; all 313 checks across 18 suites pass, including real Windows console control events. |
 | 2026-11-06f | Fixed three confirmed review findings. Console handlers only set a lock-free latch; runner polls/watchers invoke stop outside the signal handler. Main-thread runners share one process registration and restore the original handlers after the last exit, regardless of exit order; one signal stops all of them. Relay maps normalize native local IDs to bare string keys, shared with callbacks and cancellations; the test trader now returns the real local-ID format. All seven initial reproduction checks failed before the fix; with numeric-ID coverage there are eight new checks, 294 total across 17 suites. |

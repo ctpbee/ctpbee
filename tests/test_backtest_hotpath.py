@@ -133,7 +133,7 @@ for d in trade_dates:
         bad_index += 1
     if is_trade_date(d) is not (d in trade_dates):
         bad_member += 1
-check("A1 trade_date_index 对全部 8800 个交易日与 list.index 同下标",
+check(f"A1 trade_date_index 对全部 {len(trade_dates)} 个交易日与 list.index 同下标",
       bad_index == 0, f"不一致 {bad_index}")
 check("A2 is_trade_date 对全部交易日与 `in list` 一致",
       bad_member == 0, f"不一致 {bad_member}")
@@ -297,10 +297,10 @@ check("E4 旧实现在同样 5000 次调用下每根 bar 都重算",
 check("F1 get_day_from 向后 +1/+2 个交易日",
       get_day_from("2026-08-21") == "2026-08-24"
       and get_day_from("2026-08-21", 2) == "2026-08-25")
-check("F2 get_day_from 支持负步长(与原实现同样允许负下标回绕)",
+check("F2 get_day_from 支持有效范围内的负步长",
       get_day_from("2026-08-24", -1) == "2026-08-21")
 try:
-    get_day_from("2026-12-31")
+    get_day_from(trade_dates[-1])
     f3 = False
 except IndexError as exc:
     f3 = str(exc) == "参数date不为交易日"

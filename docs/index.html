@@ -642,7 +642,7 @@ result = app.get_result(report=<span class="r">True</span>, auto_open=<span clas
     <div class="kicker">10 / CAVEATS</div>
     <h2><span class="idx">11</span><span class="zh">注意事项</span><span class="en">Caveats</span></h2>
     <ul class="clean warn">
-        <li><span class="zh"><b>交易日历有边界</b>: 内置日历目前覆盖至 <b>2026-12-31</b>，跨年前后请更新 <code>ctpbee/date.py</code>，否则时段判断与交易日推导将失效</span><span class="en"><b>Calendar horizon</b>: the built-in calendar currently covers up to <b>2026-12-31</b> — update <code>ctpbee/date.py</code> around year-end or session gating and trade-day derivation silently stop working</span></li>
+        <li><span class="zh"><b>交易日历有边界</b>: 内置日历目前覆盖至 <b>2027-12-31</b>，跨年前后请更新 <code>ctpbee/date.py</code>，否则时段判断与交易日推导将失效</span><span class="en"><b>Calendar horizon</b>: the built-in calendar currently covers up to <b>2027-12-31</b> — update <code>ctpbee/date.py</code> around year-end or session gating and trade-day derivation silently stop working</span></li>
         <li><span class="zh"><b>行情时间戳为 100ms 量化</b>: 历史契约，依赖毫秒精度的策略需知悉</span><span class="en"><b>100 ms timestamp quantization</b>: a historical contract — millisecond-sensitive strategies should be aware</span></li>
         <li><span class="zh"><b>大商所时间戳用本机日期</b>: DCE 的 ActionDay 是交易日，引擎用 <code>date.today()</code> 拼接——请在北京时区主机上运行</span><span class="en"><b>DCE uses the local date</b>: DCE's ActionDay is the trading day, so the engine stitches <code>date.today()</code> — run on a Beijing-time host</span></li>
         <li><span class="zh"><b>涨跌停单边行情</b>: CTP 无价档位的哨兵值(极大浮点数)会原样进入 tick 字段，消费端自行过滤</span><span class="en"><b>Limit-locked markets</b>: CTP no-price sentinels (huge floats) pass through into tick fields — filter them downstream</span></li>
