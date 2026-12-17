@@ -490,8 +490,12 @@ class LocalStack(object):
 
         """Pushes a new item to the stack"""
         with self.lock:
-            self._local.append(obj)
+            prev = self._simple.get(name)
             self._simple[name] = obj
+            if prev is not None and prev is not obj and not any(v is prev for v in self._simple.values()):
+                self._local = [item for item in self._local if item is not prev]
+            self._local = [item for item in self._local if item is not obj]
+            self._local.append(obj)
         return self._local
 
     def switch(self, name: Text):
@@ -504,23 +508,25 @@ class LocalStack(object):
 
     def del_app(self, name):
         with self.lock:
-            if name in self._simple.keys():
-                index = self._local.index(self._simple.get(name))
-                self._simple[name].release()
-                del self._simple[name]
-                self._local[index].release()
-                del self._local[index]
+            app = self._simple.pop(name, None)
+            if app is None:
+                return
+            self._local = [item for item in self._local if item is not app]
+        # Release once, outside the registry lock. Async apps return a
+        # coroutine so callers can await del_app(name).
+        return app.release()
 
     def pop(self):
         """Removes the topmost item from the stack, will return the
         old value or `None` if the stack was already empty.
         """
-        if self._local is None:
-            return None
-        elif len(self._local) == 1:
-            return self._local[-1]
-        else:
-            return self._local.pop()
+        with self.lock:
+            if not self._local:
+                return None
+            obj = self._local.pop()
+            for key in [k for k, v in self._simple.items() if v is obj]:
+                del self._simple[key]
+            return obj
 
     @property
     def top(self):
@@ -535,9 +541,13 @@ class LocalStack(object):
 
 
 _app_context_ctx = LocalStack()
+_async_app = ContextVar("ctpbee_async_app")
 
 
 def _find_app():
+    scoped = _async_app.get(None)
+    if scoped is not None:
+        return scoped
     # 返回栈顶的app变量.
     top = _app_context_ctx.top
     if top is None:
@@ -552,7 +562,7 @@ def _get_app(name):
 
 
 def _del_app(name):
-    _app_context_ctx.del_app(name)
+    return _app_context_ctx.del_app(name)
 
 
 current_app = LocalProxy(_find_app)

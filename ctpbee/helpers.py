@@ -16,7 +16,7 @@ from time import sleep
 from typing import AnyStr, IO
 
 from ctpbee.constant import Event, EVENT_TIMER, EVENT_INIT_FINISHED, EVENT_LOG
-from ctpbee.date import trade_dates
+from ctpbee.date import _is_trading_session
 
 _missing = object()
 
@@ -213,13 +213,7 @@ def auth_time(timed: datetime):
     DAY_END = time(15, 5)
     NIGHT_START = time(20, 45)  # 夜盘启动和停止时间
     NIGHT_END = time(2, 35)
-    if DAY_END >= data_time >= DAY_START:
-        return True
-    if data_time >= NIGHT_START:
-        return True
-    if data_time <= NIGHT_END:
-        return True
-    return False
+    return _is_trading_session(timed, DAY_START, DAY_END, NIGHT_START, NIGHT_END)
 
 
 def run_forever(app):
@@ -237,16 +231,9 @@ def run_forever(app):
         if not app.p_flag:
             break
         current_time = datetime.now()
-        date = str(current_time.date())
-
-        if date not in trade_dates:
-            running_me = False
-        else:
-            running_me = True
-        if auth_time(current_time):
-            pass
-        else:
-            running_me = False
+        # Saturday early morning can still belong to Friday's night session;
+        # testing only today's calendar membership would suspend it too early.
+        running_me = auth_time(current_time)
         if running_me and not running_status:
             """ 到了该启动的时间但是没运行 """
             app.recorder.clear_all()  # 清空记录器中所有的数据
@@ -293,20 +280,27 @@ def refresh_query(app, signals, refresh):
 
     while True:
         now = datetime.now()
-        if refresh and (now - p).seconds >= app.config['REFRESH_INTERVAL']:
-            app.trader.query_account()
+        if not app.r_flag:
+            break
+        trader = app.trader
+        if refresh and trader is not None and (now - p).total_seconds() >= app.config['REFRESH_INTERVAL']:
+            trader.query_account()
             p = now
-            if app.trader.ready and not app.trader.init_local:
-                app.trader.on_event(type=EVENT_INIT_FINISHED, data={})
-                app.trader.on_event(type=EVENT_LOG, data="交易接口初始化完成")
-                app.trader.init_local = True
-        if signals is not None and (now - c).seconds >= app.config['TIMER_INTERVAL']:
+            if getattr(trader, "ready", False) and not getattr(trader, "init_local", False):
+                trader.on_event(type=EVENT_INIT_FINISHED, data={})
+                trader.on_event(type=EVENT_LOG, data="交易接口初始化完成")
+                trader.init_local = True
+        if signals is not None and (now - c).total_seconds() >= app.config['TIMER_INTERVAL']:
             event = Event(type=EVENT_TIMER)
             signals.timer_signal.send(event)
             c = now
         if not app.r_flag:
             break
-        sleep(0.1)
+        stop_event = getattr(app, "_thread_stop", None)
+        if stop_event is not None:
+            stop_event.wait(0.1)
+        else:
+            sleep(0.1)
 
 
 def call(func):
@@ -321,7 +315,8 @@ def call(func):
         d = func(*args, **kwargs)
         self, event = args
         for ext in self.app._extensions.values():
-            if self.app.config.get('INSTRUMENT_INDEPEND'):
+            if (self.app.config.get('INSTRUMENT_INDEPEND')
+                    and not getattr(ext, '_bypass_instrument_filter', False)):
                 if len(ext.instrument_set) == 0:
                     warnings.warn(
                         "你当前开启策略对应订阅行情功能, 当前策略的订阅行情数量为0,请确保你的订阅变量是否为instrument_set,以及订阅具体代码")
@@ -347,7 +342,8 @@ def async_call(func):
         d = await func(*args, **kwargs)
         self, event = args
         for value in self.app._extensions.values():
-            if self.app.config['INSTRUMENT_INDEPEND']:
+            if (self.app.config.get('INSTRUMENT_INDEPEND')
+                    and not getattr(value, '_bypass_instrument_filter', False)):
                 if len(value.instrument_set) == 0:
                     warnings.warn(
                         "你当前开启策略对应订阅行情功能, 当前策略的订阅行情数量为0,请确保你的订阅变量是否为instrument_set,以及订阅具体代码")

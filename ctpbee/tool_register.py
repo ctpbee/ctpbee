@@ -23,9 +23,11 @@ Tool 体系(level.Tool)只是它的内置用户。
     方法向上传播(宿主可能位于行情热路径);
   * 触发时对回调列表做快照迭代: 回调执行中注册/退订不影响本轮,
     下一轮生效;
-  * 从未订阅过的对象零额外成本(一次 getattr 判断)。
+  * 未订阅的对象不遍历回调; async 引擎中等待方法结果和订阅钩子。
 """
 import logging
+import inspect
+import asyncio
 from functools import wraps
 
 logger = logging.getLogger("ctpbee.tool_register")
@@ -95,7 +97,27 @@ def tool_register(tool_type=None):
 
     def decorator(func):
         @wraps(func)
+        async def async_wrapper(self, *args, **kwargs):
+            ret = func(self, *args, **kwargs)
+            if inspect.isawaitable(ret):
+                ret = await ret
+            linked = getattr(self, _LINKED_ATTR, None)
+            if linked:
+                for take in tuple(linked.get(tool_type, ())):
+                    try:
+                        result = take(ret)
+                        if inspect.isawaitable(result):
+                            await result
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        _warn_throttled("hook_error", "tool_register async callback failed: {!r}".format(exc))
+            return ret
+
+        @wraps(func)
         def wrapper(self, *args, **kwargs):
+            if getattr(getattr(self, "app", None), "engine_method", None) == "async":
+                return async_wrapper(self, *args, **kwargs)
             ret = func(self, *args, **kwargs)
             linked = getattr(self, _LINKED_ATTR, None)
             if linked:
@@ -110,6 +132,6 @@ def tool_register(tool_type=None):
                             f"({getattr(func, '__qualname__', func)}): {e!r}")
             return ret
 
-        return wrapper
+        return async_wrapper if inspect.iscoroutinefunction(func) else wrapper
 
     return decorator

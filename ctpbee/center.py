@@ -27,7 +27,6 @@ class PositionModel(dict):
     """
     单个合约的标准持仓对象
     """
-    __getattr__ = dict.__getitem__
     __setattr__ = dict.__setitem__
     v_ext = ['exchange', 'symbol', "local_symbol"]
     u_ext = ['direction', 'local_position_id']
@@ -37,7 +36,17 @@ class PositionModel(dict):
         self._update_attr(long, "long")
         self._update_attr(short, "short")
 
+    def __getattr__(self, item):
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        try:
+            return self[item]
+        except KeyError:
+            raise AttributeError(item) from None
+
     def _update_attr(self, attr, direction):
+        if attr is None:
+            return
         if direction == "long":
             for i, v in attr._to_dict().items():
                 if i in self.v_ext:
@@ -58,10 +67,10 @@ class PositionModel(dict):
 
 
 class BasicCenterModel(ABC):
-    __dict__ = {}
-
     def __getattr__(self, item):
         """ 返回"""
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
         if item not in self.__dict__.keys():
             return Missing.create_obj(item)
         return self.__dict__[item]
@@ -107,14 +116,16 @@ class Center(BasicCenterModel, dict):
         """
         返回最新的一个orderid
         """
-        return self.orders[-1].order_id
+        orders = self.orders
+        return orders[-1].order_id if orders else None
 
     @property
     def last_order(self) -> OrderData:
         """
         返回最新的一个报单
         """
-        return self.orders[-1]
+        orders = self.orders
+        return orders[-1] if orders else None
 
     @property
     def active_orders(self) -> List[OrderData]:

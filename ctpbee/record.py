@@ -25,12 +25,11 @@ class Recorder(object):
         self.active_orders = {}
         self.local_contract_price_mapping = {}
         self.app = app
+        self.__common_sig_name = []
+        self.__app_sig_name = []
         self.register_event()
         self.position_manager = LocalPositionManager(app=self.app)
         self.main_contract_mapping = defaultdict(list)
-
-        self.__common_sig_name = None
-        self.__app_sig_name = None
 
     @staticmethod
     def get_local_time():
@@ -70,7 +69,16 @@ class Recorder(object):
         )
 
     def process_timer_event(self, event):
-        [x.on_realtime() for x in self.app._extensions.values()]
+        for ext in list(self.app._extensions.values()):
+            ext(event)
+
+    def unregister_event(self):
+        for names, source in ((self.__common_sig_name, signal.common_signals),
+                              (self.__app_sig_name, self.app.app_signal)):
+            for name in names:
+                getattr(source, name + "_signal").disconnect(self.get_func(name))
+        self.__common_sig_name = []
+        self.__app_sig_name = []
 
     def process_init_event(self, event):
         """处理初始化完成事件"""
@@ -104,15 +112,19 @@ class Recorder(object):
         tick: TickData = event.data
         self.ticks[tick.local_symbol] = tick
         self.position_manager.update_tick(tick, tick.pre_settlement_price)
-        for tool in self.app.tools.values():
-            tool.on_tick(tick)
+        for tool in list(self.app.tools.values()):
+            on_tick = getattr(tool, "on_tick", None)
+            if on_tick is not None:
+                on_tick(tick)
 
     @call
     def process_bar_event(self, event: Event):
         bar: BarData = event.data
         self.bar[bar.local_symbol] = bar
-        for tool in self.app.tools.values():
-            tool.on_bar(bar)
+        for tool in list(self.app.tools.values()):
+            on_bar = getattr(tool, "on_bar", None)
+            if on_bar is not None:
+                on_bar(bar)
 
     @call
     def process_order_event(self, event: Event):
@@ -127,8 +139,10 @@ class Recorder(object):
             self.active_orders.pop(order.local_order_id)
         self.position_manager.update_order(order)
 
-        for tool in self.app.tools.values():
-            tool.on_order(order)
+        for tool in list(self.app.tools.values()):
+            on_order = getattr(tool, "on_order", None)
+            if on_order is not None:
+                on_order(order)
 
     @call
     def process_trade_event(self, event: Event):
@@ -136,8 +150,10 @@ class Recorder(object):
         trade = event.data
         self.trades[trade.local_trade_id] = trade
         self.position_manager.update_trade(trade)
-        for tool in self.app.tools.values():
-            tool.on_trade(trade)
+        for tool in list(self.app.tools.values()):
+            on_trade = getattr(tool, "on_trade", None)
+            if on_trade is not None:
+                on_trade(trade)
 
     @call
     def process_position_event(self, event: Event):
@@ -145,11 +161,19 @@ class Recorder(object):
         position = event.data
         self.positions[position.local_position_id] = position
         self.position_manager.update_position(position)
+        for tool in list(self.app.tools.values()):
+            on_position = getattr(tool, "on_position", None)
+            if on_position is not None:
+                on_position(position)
 
     def process_account_event(self, event: Event):
         """"""
         account = event.data
         self.account = account
+        for tool in list(self.app.tools.values()):
+            on_account = getattr(tool, "on_account", None)
+            if on_account is not None:
+                on_account(account)
 
         for value in self.app._extensions.values():
             value(event)
@@ -277,6 +301,7 @@ class Recorder(object):
         self.orders.clear()
         self.trades.clear()
         self.positions.clear()
+        self.position_manager.clear()
         self.contracts.clear()
         self.errors.clear()
         self.active_orders.clear()

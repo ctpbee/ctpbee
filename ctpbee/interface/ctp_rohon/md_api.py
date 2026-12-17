@@ -6,6 +6,10 @@ from ctpbee.interface.func import *
 
 from ctpbee.interface.ctp_rohon.lib import *
 
+# 性能(2026-10-10): 与 ctp/md_api.py 同步 —— tick 信号为模块级单例,
+# 预绑定省去每个 tick 的 f-string + 两层属性查找
+_TICK_SIGNAL = ctpbee.signals.common_signals.tick_signal
+
 
 class RHMdApi(RohonMdApi):
     """"""
@@ -18,6 +22,7 @@ class RHMdApi(RohonMdApi):
 
         self.reqid = 0
         self.app_signal = app_signal
+        self._api_created = False
         self.connect_status = False
         self.login_status = False
         self.subscribed = set()
@@ -32,9 +37,7 @@ class RHMdApi(RohonMdApi):
 
     def on_event(self, type, data):
         if type == EVENT_TICK:
-            event = Event(type=type, data=data)
-            signal = getattr(ctpbee.signals.common_signals, f"{type}_signal")
-            signal.send(event)
+            _TICK_SIGNAL.send(Event(type=type, data=data))
         else:
             event = Event(type=type, data=data)
             signal: NamedSignal = getattr(self.app_signal, f"{type}_signal")
@@ -60,11 +63,11 @@ class RHMdApi(RohonMdApi):
         """
         Callback when user is logged in.
         """
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.login_status = True
             self.on_event(type=EVENT_LOG, data="行情服务器登录成功")
 
-            for symbol in self.subscribed:
+            for symbol in list(self.subscribed):
                 self.subscribeMarketData(symbol)
         else:
             error["detail"] = "行情登录失败"
@@ -74,15 +77,17 @@ class RHMdApi(RohonMdApi):
         """
         Callback when error occured.
         """
-        error['detail'] = "行情接口报错"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error) if error else {}
+        err['detail'] = "行情接口报错"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRspSubMarketData(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error or not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             return
-        error['detail'] = "行情订阅失败"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error)
+        err['detail'] = "行情订阅失败"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRtnDepthMarketData(self, data: dict):
         """
@@ -107,6 +112,7 @@ class RHMdApi(RohonMdApi):
             exchange=exchange,
             datetime=datetimed,
             name=symbol_name_map.get(symbol, "None"),
+            trading_day=str(data.get("TradingDay", "") or ""),
             volume=data["Volume"],
             last_price=data["LastPrice"],
             limit_up=data["UpperLimitPrice"],
@@ -153,14 +159,15 @@ class RHMdApi(RohonMdApi):
         self.password = info['password']
         self.brokerid = info['brokerid']
 
-        # If not connected, then start connection first.
-        if not self.connect_status:
+        # If not created, then create and start connection first.
+        if not self._api_created:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcMdApi(str(path) + "\\Md")
+            self.createFtdcMdApi(os.path.join(str(path), "Md"))
+            self._api_created = True
             self.registerFront(info['md_address'])
             self.init()
         # If already connected, then login immediately.
-        elif not self.login_status:
+        elif self.connect_status and not self.login_status:
             self.login()
 
     def login(self):
@@ -198,5 +205,4 @@ class RHMdApi(RohonMdApi):
         """
         Close the connection.
         """
-        if self.connect_status:
-            self.exit()
+        close_native_api(self)

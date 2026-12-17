@@ -2,9 +2,7 @@ import io
 import re
 import sys
 
-from pathlib import Path
-
-from setuptools import setup
+from setuptools import find_packages, setup
 
 with io.open("ctpbee/__init__.py", "rt", encoding="utf8") as f:
     context = f.read()
@@ -29,10 +27,9 @@ install_requires = ["pytz", "blinker", "requests", "simplejson", "lxml", "jinja2
 if sys.version_info.major == 3 and sys.version_info.minor == 6:
     install_requires.append("dataclasses")
 
-pkgs = ['ctpbee', 'ctpbee.context', 'ctpbee.exceptions', 'ctpbee.data_handle', 'ctpbee.interface',
-        'ctpbee.interface.ctp', "ctpbee.interface.local", "ctpbee.interface.looper", "ctpbee.interface.ctp_mini",
-        'ctpbee.jsond', "ctpbee.looper",
-        "ctpbee.indicator"]
+# Discover adapters as well as the core; the hand-maintained list omitted
+# ctp_rohon, so a source checkout worked while an installed wheel could not.
+pkgs = find_packages(include=["ctpbee", "ctpbee.*"])
 
 setup(
     name='ctpbee',
@@ -45,6 +42,7 @@ setup(
     long_description_content_type="text/markdown",
     packages=pkgs,
     install_requires=install_requires,
+    extras_require={"async": ["redis>=5"]},
     platforms=["Windows", "Linux", "Mac OS-X"],
     package_dir={'ctpbee': 'ctpbee'},
     zip_safe=False,

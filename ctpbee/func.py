@@ -17,7 +17,13 @@ from ctpbee.constant import \
      MarketDataRequest)
 from ctpbee.context import current_app
 from ctpbee.context import get_app
-from ctpbee.date import trade_dates
+from ctpbee.date import (
+    trade_dates,
+    _is_trading_session,
+    has_night_session,
+    is_trade_date,
+    trade_date_index,
+)
 from ctpbee.exceptions import TraderError, MarketError
 
 
@@ -83,7 +89,9 @@ class Helper(object):
         "CZCE": Exchange.CZCE,
         "CFFEX": Exchange.CFFEX,
         "DCE": Exchange.DCE,
-        "CTP": Exchange.CTP
+        "GFEX": Exchange.GFEX,
+        "CTP": Exchange.CTP,
+        "TTS": Exchange.TTS,
     }
 
     offset_map = {
@@ -125,7 +133,12 @@ class Helper(object):
     def generate_cancel_req_by_str(cls, symbol: str, exchange: str, order_id: str):
         if "." in symbol:
             symbol = symbol.split(".")[0]
-        return CancelRequest(symbol=symbol, exchange=cls.exchange_map.get(exchange), order_id=order_id)
+        resolved_exchange = (
+            cls.exchange_map.get(exchange.upper(), exchange)
+            if isinstance(exchange, str)
+            else exchange
+        )
+        return CancelRequest(symbol=symbol, exchange=resolved_exchange, order_id=order_id)
 
     @classmethod
     def generate_cancel_req_by_var(cls, symbol: str, exchange: Exchange, order_id: str):
@@ -159,7 +172,7 @@ class Helper(object):
     def generate_market_request(cls, symbol: str, exchange: Any):
         """ 生成市场数据请求 """
         if "." in symbol:
-            symbol = symbol.split(".")[1]
+            symbol = symbol.split(".")[0]
         if isinstance(exchange, Exchange):
             exchange = exchange.value
         return MarketDataRequest(symbol=symbol, exchange=exchange)
@@ -175,19 +188,18 @@ NIGHT_END = time(2, 35)
 
 def get_current_trade_day(timing: datetime) -> None or date:
     current_string = str(timing.date())
-
     last_day = str((timing + timedelta(days=-1)).date())
 
-    if timing.time() <= DAY_END and current_string in trade_dates:
+    if timing.time() <= DAY_END and is_trade_date(current_string):
         return current_string
-    if timing.time() > DAY_END and current_string in trade_dates:
-        index = trade_dates.index(current_string)
-        return trade_dates[index + 1]
+    if timing.time() > DAY_END and is_trade_date(current_string):
+        next_index = trade_date_index(current_string) + 1
+        return trade_dates[next_index] if next_index < len(trade_dates) else None
 
-    if current_string not in trade_dates and last_day in trade_dates and timing.time() < NIGHT_END:
-        """ 如果是周六凌晨2：30以前, 当前不为交易日 且前一日为交易日 返回下一个交易日"""
-        index = trade_dates.index(last_day)
-        return trade_dates[index + 1]
+    if not is_trade_date(current_string) and has_night_session(last_day) and timing.time() < NIGHT_END:
+        """ 如果是有效夜盘延续的次日凌晨(如周六凌晨2:35前, 排除节前无夜盘的假期凌晨) 返回下一个交易日 """
+        next_index = trade_date_index(last_day) + 1
+        return trade_dates[next_index] if next_index < len(trade_dates) else None
     return None
 
 
@@ -218,28 +230,8 @@ class Hickey(object):
         }
 
     def auth_time(self, current: datetime):
-        current_string = str(current.date())
-
-        last_day = str((current + timedelta(days=-1)).date())
-        """
-        如果前一天是交易日, 今天不是 那么交易到今晚晚上2点：30
-        
-        如果前一天不是交易日,今天是  那么早盘前 不启动 
-        
-        如果前一天不是交易日, 今天也不是交易日 那么不启动 
-        """
-        if (last_day in trade_dates and current_string not in trade_dates and current.time() > self.NIGHT_END) or \
-                (last_day not in trade_dates and current_string in trade_dates and current.time() < self.DAY_START) or \
-                (last_day not in trade_dates and current_string not in trade_dates):
-            return False
-
-        if self.DAY_END >= current.time() >= self.DAY_START:
-            return True
-        if current.time() >= self.NIGHT_START:
-            return True
-        if current.time() <= self.NIGHT_END:
-            return True
-        return False
+        return _is_trading_session(current, self.DAY_START, self.DAY_END,
+                                   self.NIGHT_START, self.NIGHT_END)
 
     def run_all_app(self, app_func):
         from ctpbee.app import CtpBee

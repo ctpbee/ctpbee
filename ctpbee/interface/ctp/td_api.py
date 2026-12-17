@@ -20,6 +20,7 @@ Notice : 神兽保佑 ，测试一次通过
 //
 """
 from collections import defaultdict
+from threading import Lock
 
 from ctpbee.constant import *
 from ctpbee.interface.ctp.lib import *
@@ -50,8 +51,8 @@ class BeeTdApi(TdApi, LoginRequired):
         self.trade_data = []
         self.positions = {}
 
-        self.choices = list(range(50000, 1000000))
         self.order_ref = 0
+        self._order_ref_lock = Lock()
 
         self.symbol_exchange_mapping = {}
         self.sysid_orderid_map = {}
@@ -74,6 +75,7 @@ class BeeTdApi(TdApi, LoginRequired):
     def onFrontConnected(self):
         """"""
         self.connect_status = True
+        self.connect_required = True
         self.on_event(type=EVENT_LOG, data="交易连接成功")
 
         if self.auth_code:
@@ -89,7 +91,7 @@ class BeeTdApi(TdApi, LoginRequired):
 
     def onRspAuthenticate(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error['ErrorID']:
+        if not error or not error.get('ErrorID'):
             self.connect_required = True
             self.on_event(type=EVENT_LOG, data="交易服务器验证成功")
             self.login()
@@ -99,7 +101,7 @@ class BeeTdApi(TdApi, LoginRequired):
 
     def onRspUserLogin(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.frontid = data["FrontID"]
             self.sessionid = data["SessionID"]
             self.login_required = True
@@ -119,29 +121,41 @@ class BeeTdApi(TdApi, LoginRequired):
 
     def onRspOrderInsert(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        order_ref = data["OrderRef"]
-        order_id = f"{self.frontid}_{self.sessionid}_{order_ref}"
-        symbol = data["InstrumentID"]
-        exchange = symbol_exchange_map[symbol]
-        order = OrderData(
-            symbol=symbol,
-            exchange=exchange,
-            order_id=order_id,
-            direction=DIRECTION_CTP2VT[data["Direction"]],
-            offset=OFFSET_CTP2VT[data["CombOffsetFlag"]],
-            price=data["LimitPrice"],
-            volume=data["VolumeTotalOriginal"],
-            status=Status.REJECTED,
-            gateway_name=self.gateway_name
-        )
-        self.on_event(type=EVENT_ORDER, data=order)
-        error['detail'] = "交易委托失败"
-        self.on_event(type=EVENT_ERROR, data=error)
+        if data:
+            order_ref = data.get("OrderRef", "")
+            order_id = f"{self.frontid}_{self.sessionid}_{order_ref}"
+            symbol = data.get("InstrumentID", "")
+            exchange = symbol_exchange_map.get(symbol, Exchange.CTP)
+            raw_offset = data.get("CombOffsetFlag") or ""
+            offset = OFFSET_CTP2VT.get(raw_offset, OFFSET_CTP2VT.get(raw_offset[:1], Offset.NONE))
+            order = OrderData(
+                symbol=symbol,
+                exchange=exchange,
+                order_id=order_id,
+                direction=DIRECTION_CTP2VT.get(data.get("Direction", ""), Direction.NET),
+                offset=offset,
+                price=data.get("LimitPrice", 0),
+                volume=data.get("VolumeTotalOriginal", 0),
+                status=Status.REJECTED,
+                gateway_name=self.gateway_name
+            )
+            self.on_event(type=EVENT_ORDER, data=order)
+        err = dict(error) if error else {}
+        err['detail'] = "交易委托失败"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRspOrderAction(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        error['detail'] = "交易撤单失败"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error) if error else {}
+        err['detail'] = "交易撤单失败"
+        self.on_event(type=EVENT_ERROR, data=err)
+
+    def onErrRtnOrderAction(self, data: dict, error: dict):
+        """"""
+        if error and error.get("ErrorID"):
+            err = dict(error)
+            err['detail'] = "交易撤单失败"
+            self.on_event(type=EVENT_ERROR, data=err)
 
     def onRspQueryMaxOrderVolume(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
@@ -159,91 +173,88 @@ class BeeTdApi(TdApi, LoginRequired):
         """
         仓位回调逻辑
         """
-        if not data:
-            if last:
-                self.position_required = True
-            return
-        key = f"{data['InstrumentID'], data['PosiDirection']}"
-        position = self.positions.get(key, None)
-        try:
-            if not position:
-                position = PositionData(
-                    symbol=data["InstrumentID"],
-                    exchange=symbol_exchange_map[data["InstrumentID"]],
-                    direction=DIRECTION_CTP2VT[data["PosiDirection"]],
-                    gateway_name=self.gateway_name
-                )
-                self.positions[key] = position
-            # For SHFE position data update
-            if position.exchange == Exchange.SHFE:
-                if data["YdPosition"] and not data["TodayPosition"]:
-                    # position.yd_volume = data["Position"]
-                    position.__set_hole__("yd_volume", data["Position"])
-            # For other exchange position data update
-            else:
-                # position.yd_volume = data["Position"] - data["TodayPosition"]
-                position.__set_hole__("yd_volume", data["Position"] - data["TodayPosition"])
+        if data:
+            key = f"{data['InstrumentID'], data['PosiDirection']}"
+            position = self.positions.get(key, None)
+            try:
+                if not position:
+                    raw_pd = data["PosiDirection"]
+                    direction = POSIDIRECTION_CTP2VT.get(raw_pd) or DIRECTION_CTP2VT[raw_pd]
+                    position = PositionData(
+                        symbol=data["InstrumentID"],
+                        exchange=symbol_exchange_map[data["InstrumentID"]],
+                        direction=direction,
+                        gateway_name=self.gateway_name
+                    )
+                    self.positions[key] = position
+                # For SHFE/INE position data update
+                if position.exchange in (Exchange.SHFE, Exchange.INE):
+                    if data["YdPosition"] and not data["TodayPosition"]:
+                        position.__set_hole__("yd_volume", position.yd_volume + data["Position"])
+                # For other exchange position data update
+                else:
+                    position.__set_hole__("yd_volume", position.yd_volume + data["Position"] - data["TodayPosition"])
 
-            # Get contract size (spread contract has no size value)
-            size = symbol_size_map.get(position.symbol, 0)
+                # Get contract size (spread contract has no size value)
+                size = symbol_size_map.get(position.symbol, 0)
 
-            # Calculate previous position cost
-            cost = position.price * position.volume * size
+                # Calculate previous position cost
+                cost = position.price * position.volume * size
 
-            # Update new position volume
-            # position.volume += data["Position"]
-            position.__set_hole__("volume", position.volume + data["Position"])
-            # position.pnl += data["PositionProfit"]
-            position.__set_hole__("pnl", position.pnl + data["PositionProfit"])
+                # Update new position volume
+                # position.volume += data["Position"]
+                position.__set_hole__("volume", position.volume + data["Position"])
+                # position.pnl += data["PositionProfit"]
+                position.__set_hole__("pnl", position.pnl + data["PositionProfit"])
 
-            # Calculate average position price
-            if position.volume and size:
-                cost += data["PositionCost"]
-                # position.price = cost / (position.volume * size)
-                position.__set_hole__("price", cost / (position.volume * size))
-                self.open_cost_dict[position.symbol]["size"] = size
-
-            # Get frozen volume
-            if position.direction == Direction.LONG:
-                # position.frozen += data["ShortFrozen"]
-                position.__set_hole__("frozen", position.frozen + data["ShortFrozen"])
-
+                # Calculate average position price
                 if position.volume and size:
-                    if not self.open_cost_dict[position.symbol].get("long"):
-                        self.open_cost_dict[position.symbol]["long"] = 0
+                    cost += data["PositionCost"]
+                    # position.price = cost / (position.volume * size)
+                    position.__set_hole__("price", cost / (position.volume * size))
+                    self.open_cost_dict[position.symbol]["size"] = size
 
-                    self.open_cost_dict[position.symbol]["long"] += data['OpenCost']
-                    # position.open_price = self.open_cost_dict[position.symbol]["long"] / (
-                    #         position.volume * size)
-                    position.__set_hole__("open_price", self.open_cost_dict[position.symbol]["long"] / (
-                            position.volume * size))
-                    # 先算出当前的最新价格
-                    current_price = position.pnl / \
-                                    (size * position.volume) + position.price
+                # Get frozen volume
+                if position.direction == Direction.LONG:
+                    # position.frozen += data["ShortFrozen"]
+                    position.__set_hole__("frozen", position.frozen + data["ShortFrozen"])
 
-                    # position.float_pnl = (current_price - position.open_price) * size * position.volume
-                    position.__set_hole__("float_pnl", (current_price - position.open_price) * size * position.volume)
+                    if position.volume and size:
+                        if not self.open_cost_dict[position.symbol].get("long"):
+                            self.open_cost_dict[position.symbol]["long"] = 0
 
-            else:
-                # position.frozen += data["LongFrozen"]
-                position.__set_hole__("frozen", position.frozen + data["LongFrozen"])
+                        self.open_cost_dict[position.symbol]["long"] += data['OpenCost']
+                        # position.open_price = self.open_cost_dict[position.symbol]["long"] / (
+                        #         position.volume * size)
+                        position.__set_hole__("open_price", self.open_cost_dict[position.symbol]["long"] / (
+                                position.volume * size))
+                        # 先算出当前的最新价格
+                        current_price = position.pnl / \
+                                        (size * position.volume) + position.price
 
-                if position.volume and size:
-                    if not self.open_cost_dict[position.symbol].get("short"):
-                        self.open_cost_dict[position.symbol]["short"] = 0
+                        # position.float_pnl = (current_price - position.open_price) * size * position.volume
+                        position.__set_hole__("float_pnl", (current_price - position.open_price) * size * position.volume)
 
-                    self.open_cost_dict[position.symbol]["short"] += data['OpenCost']
-                    # position.open_price = self.open_cost_dict[position.symbol]["short"] / (
-                    #         position.volume * size)
-                    position.__set_hole__("open_price", self.open_cost_dict[position.symbol]["short"] / (
-                            position.volume * size))
-                    current_price = position.price - \
-                                    position.pnl / (size * position.volume)
-                    # position.float_pnl = (position.open_price - current_price) * size * position.volume
-                    position.__set_hole__("float_pnl", (position.open_price - current_price) * size * position.volume)
+                elif position.direction == Direction.SHORT:
+                    # position.frozen += data["LongFrozen"]
+                    position.__set_hole__("frozen", position.frozen + data["LongFrozen"])
 
-        except KeyError:
-            print(data)
+                    if position.volume and size:
+                        if not self.open_cost_dict[position.symbol].get("short"):
+                            self.open_cost_dict[position.symbol]["short"] = 0
+
+                        self.open_cost_dict[position.symbol]["short"] += data['OpenCost']
+                        # position.open_price = self.open_cost_dict[position.symbol]["short"] / (
+                        #         position.volume * size)
+                        position.__set_hole__("open_price", self.open_cost_dict[position.symbol]["short"] / (
+                                position.volume * size))
+                        current_price = position.price - \
+                                        position.pnl / (size * position.volume)
+                        # position.float_pnl = (position.open_price - current_price) * size * position.volume
+                        position.__set_hole__("float_pnl", (position.open_price - current_price) * size * position.volume)
+
+            except KeyError:
+                print(data)
 
         if last:
             for position in self.positions.values():
@@ -255,6 +266,8 @@ class BeeTdApi(TdApi, LoginRequired):
 
     def onRspQryTradingAccount(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
+        if not data or "AccountID" not in data:
+            return
         account = AccountData(
             accountid=data["AccountID"],
             balance=data["Balance"],
@@ -275,88 +288,92 @@ class BeeTdApi(TdApi, LoginRequired):
         """
         Callback of instrument query.
         """
-        product = PRODUCT_CTP2VT.get(data["ProductClass"], None)
-        try:
-            end_delivery_date = datetime.strptime(
-                data["EndDelivDate"], "%Y%m%d"),
-            start_delivery_date = datetime.strptime(
-                data["StartDelivDate"], "%Y%m%d"),
-            open_date = datetime.strptime(data['OpenDate'], "%Y%m%d"),
-            is_trading = bool(data["IsTrading"]),
-            create_date = datetime.strptime(data['CreateDate'], "%Y%m%d")
-        except ValueError:
-            end_delivery_date = None
-            start_delivery_date = None
-            open_date = None
-            is_trading = None
-            create_date = None
+        if data:
+            product = PRODUCT_CTP2VT.get(data.get("ProductClass"), None)
+            try:
+                end_delivery_date = datetime.strptime(
+                    data["EndDelivDate"], "%Y%m%d")
+                start_delivery_date = datetime.strptime(
+                    data["StartDelivDate"], "%Y%m%d")
+                open_date = datetime.strptime(data['OpenDate'], "%Y%m%d")
+                is_trading = bool(data["IsTrading"])
+                create_date = datetime.strptime(data['CreateDate'], "%Y%m%d")
+            except (ValueError, KeyError):
+                end_delivery_date = None
+                start_delivery_date = None
+                open_date = None
+                is_trading = None
+                create_date = None
 
-        # 此处去掉 if product 原因是：if product 过滤掉了交易所标准套利合约
-        # 如果 ProductClass 的字段，在 PRODUCT_CTP2VT 中没有定义，那么该合约是交易所标准套利合约，如：SP eb2402&eb2403
-        try:
-            # For option only
-            if product == Product.OPTION:
-                option_underlying = data["UnderlyingInstrID"],
-                option_type = OPTIONTYPE_CTP2VT.get(
-                    data["OptionsType"], None),
-                option_strike = data["StrikePrice"],
-                option_expiry = datetime.strptime(
-                    data["ExpireDate"], "%Y%m%d"),
+            # 此处去掉 if product 原因是：if product 过滤掉了交易所标准套利合约
+            # 如果 ProductClass 的字段，在 PRODUCT_CTP2VT 中没有定义，那么该合约是交易所标准套利合约，如：SP eb2402&eb2403
+            try:
+                # For option only
+                if product == Product.OPTION:
+                    option_underlying = data["UnderlyingInstrID"]
+                    option_type = OPTIONTYPE_CTP2VT.get(
+                        data["OptionsType"], None)
+                    option_strike = data["StrikePrice"]
+                    try:
+                        option_expiry = datetime.strptime(
+                            data["ExpireDate"], "%Y%m%d")
+                    except (ValueError, KeyError):
+                        option_expiry = None
+                else:
+                    option_strike: float = 0
+                    option_underlying: str = ""
+                    option_type: OptionType = None
+                    option_expiry: datetime = None
+                contract = ContractData(
+                    symbol=data["InstrumentID"],
+                    exchange=EXCHANGE_CTP2VT[data["ExchangeID"]],
+                    name=data["InstrumentName"],
+                    product=product,
+                    max_market_order_volume=data['MaxMarketOrderVolume'],
+                    min_market_order_volume=data['MinMarketOrderVolume'],
+                    max_limit_order_volume=data['MaxLimitOrderVolume'],
+                    min_limit_order_volume=data['MinLimitOrderVolume'],
+                    size=data["VolumeMultiple"],
+                    pricetick=data["PriceTick"],
+                    delivery_month=data['DeliveryMonth'],
+                    delivery_year=data['DeliveryYear'],
+                    long_margin_ratio=data['LongMarginRatio'],
+                    short_margin_ratio=data['ShortMarginRatio'],
+                    combination_type=data['CombinationType'],
+                    gateway_name=self.gateway_name,
+                    end_delivery_date=end_delivery_date,
+                    start_delivery_date=start_delivery_date,
+                    open_date=open_date,
+                    is_trading=is_trading,
+                    create_date=create_date,
+                    option_strike=option_strike,
+                    option_underlying=option_underlying,
+                    option_type=option_type,
+                    option_expiry=option_expiry,
+                    if_last=last
+                )
+            except KeyError as e:
+                import warnings
+                warnings.warn(f"未预料到的合约问题 错误信息: {e}")
             else:
-                option_strike: float = 0
-                option_underlying: str = ""
-                option_type: OptionType = None
-                option_expiry: datetime = None
-            contract = ContractData(
-                symbol=data["InstrumentID"],
-                exchange=EXCHANGE_CTP2VT[data["ExchangeID"]],
-                name=data["InstrumentName"],
-                product=product,
-                max_market_order_volume=data['MaxMarketOrderVolume'],
-                min_market_order_volume=data['MinMarketOrderVolume'],
-                max_limit_order_volume=data['MaxLimitOrderVolume'],
-                min_limit_order_volume=data['MinLimitOrderVolume'],
-                size=data["VolumeMultiple"],
-                pricetick=data["PriceTick"],
-                delivery_month=data['DeliveryMonth'],
-                delivery_year=data['DeliveryYear'],
-                long_margin_ratio=data['LongMarginRatio'],
-                short_margin_ratio=data['ShortMarginRatio'],
-                combination_type=data['CombinationType'],
-                gateway_name=self.gateway_name,
-                end_delivery_date=end_delivery_date,
-                start_delivery_date=start_delivery_date,
-                open_date=open_date,
-                is_trading=is_trading,
-                create_date=create_date,
-                option_strike=option_strike,
-                option_underlying=option_underlying,
-                option_type=option_type,
-                option_expiry=option_expiry,
-                if_last=last
-            )
-        except KeyError as e:
-            import warnings
-            warnings.warn(f"未预料到的合约问题 错误信息: {e}")
-            return
-        self.symbol_exchange_mapping[data["InstrumentID"]
-        ] = EXCHANGE_CTP2VT[data["ExchangeID"]]
+                self.symbol_exchange_mapping[data["InstrumentID"]] = EXCHANGE_CTP2VT[data["ExchangeID"]]
+                self.on_event(type=EVENT_CONTRACT, data=contract)
 
-        self.on_event(type=EVENT_CONTRACT, data=contract)
-
-        symbol_exchange_map[contract.symbol] = contract.exchange
-        symbol_name_map[contract.symbol] = contract.name
-        symbol_size_map[contract.symbol] = contract.size
+                symbol_exchange_map[contract.symbol] = contract.exchange
+                symbol_name_map[contract.symbol] = contract.name
+                symbol_size_map[contract.symbol] = contract.size
 
         if last:
             self.on_event(EVENT_LOG, data="合约信息查询成功")
             self.contract_required = True
-            for data in self.order_data:
-                self.onRtnOrder(data)
-            self.order_data.clear()
-            for data in self.trade_data:
-                self.onRtnTrade(data)
-            self.trade_data.clear()
+            pending_orders, self.order_data = self.order_data, []
+            for item in pending_orders:
+                if symbol_exchange_map.get(item.get("InstrumentID", "")):
+                    self.onRtnOrder(item)
+            pending_trades, self.trade_data = self.trade_data, []
+            for item in pending_trades:
+                if symbol_exchange_map.get(item.get("InstrumentID", "")):
+                    self.onRtnTrade(item)
 
             self.query_account()
 
@@ -373,8 +390,12 @@ class BeeTdApi(TdApi, LoginRequired):
         frontid = data["FrontID"]
         sessionid = data["SessionID"]
         order_ref = data["OrderRef"]
-        if int(order_ref) > self.order_ref:
-            self.order_ref = int(order_ref) + 1
+        order_ref_str = str(order_ref).strip()
+        if order_ref_str.isdigit():
+            ref_num = int(order_ref_str)
+            with self._order_ref_lock:
+                if ref_num > self.order_ref:
+                    self.order_ref = ref_num + 1
         order_id = f"{frontid}_{sessionid}_{order_ref}"
         if data['OrderPriceType'] in ORDERTYPE_VT2CTP.values():
             ordertype = ORDERTYPE_CTP2VT[data["OrderPriceType"]]
@@ -386,23 +407,26 @@ class BeeTdApi(TdApi, LoginRequired):
         if is_local:
             self.local_order_id.append(order_id)
 
+        raw_offset = data.get("CombOffsetFlag") or ""
+        offset = OFFSET_CTP2VT.get(raw_offset, OFFSET_CTP2VT.get(raw_offset[:1], Offset.NONE))
         order = OrderData(
             symbol=symbol,
             exchange=exchange,
             order_id=order_id,
             type=ordertype,
-            direction=DIRECTION_CTP2VT[data["Direction"]],
-            offset=OFFSET_CTP2VT[data["CombOffsetFlag"]],
+            direction=DIRECTION_CTP2VT.get(data["Direction"], Direction.NET),
+            offset=offset,
             price=data["LimitPrice"],
             volume=data["VolumeTotalOriginal"],
             traded=data["VolumeTraded"],
-            status=STATUS_CTP2VT[data["OrderStatus"]],
+            status=STATUS_CTP2VT.get(data["OrderStatus"], Status.SUBMITTING),
             time=data["InsertTime"],
             gateway_name=self.gateway_name,
             is_local=is_local
         )
         self.on_event(type=EVENT_ORDER, data=order)
-        self.sysid_orderid_map[data["OrderSysID"]] = order_id
+        if data.get("OrderSysID"):
+            self.sysid_orderid_map[data["OrderSysID"]] = order_id
 
     def onRtnTrade(self, data: dict):
         """
@@ -414,16 +438,18 @@ class BeeTdApi(TdApi, LoginRequired):
             self.trade_data.append(data)
             return
 
-        order_id = self.sysid_orderid_map[data["OrderSysID"]]
-        is_local = order_id in self.local_order_id
+        order_id = self.sysid_orderid_map.get(data["OrderSysID"], "")
+        is_local = bool(order_id) and order_id in self.local_order_id
+        raw_offset = data.get("OffsetFlag") or ""
+        offset = OFFSET_CTP2VT.get(raw_offset, OFFSET_CTP2VT.get(raw_offset[:1], Offset.NONE))
 
         trade = TradeData(
             symbol=symbol,
             exchange=exchange,
             order_id=order_id,
             tradeid=data["TradeID"],
-            direction=DIRECTION_CTP2VT[data["Direction"]],
-            offset=OFFSET_CTP2VT[data["OffsetFlag"]],
+            direction=DIRECTION_CTP2VT.get(data["Direction"], Direction.NET),
+            offset=offset,
             price=data["Price"],
             volume=data["Volume"],
             time=data["TradeTime"],
@@ -489,7 +515,9 @@ class BeeTdApi(TdApi, LoginRequired):
         """
         Send new order.
         """
-        self.order_ref += 1
+        with self._order_ref_lock:
+            self.order_ref += 1
+            order_ref = self.order_ref
         ctp_req = {
             "InstrumentID": req.symbol,
             "LimitPrice": req.price,
@@ -497,7 +525,7 @@ class BeeTdApi(TdApi, LoginRequired):
             "OrderPriceType": ORDERTYPE_VT2CTP.get(req.type, ""),
             "Direction": DIRECTION_VT2CTP.get(req.direction, ""),
             "CombOffsetFlag": OFFSET_VT2CTP.get(req.offset, ""),
-            "OrderRef": str(self.order_ref),
+            "OrderRef": str(order_ref),
             "InvestorID": self.userid,
             "UserID": self.userid,
             "BrokerID": self.brokerid,
@@ -520,11 +548,24 @@ class BeeTdApi(TdApi, LoginRequired):
             ctp_req["TimeCondition"] = THOST_FTDC_TC_IOC
             ctp_req["VolumeCondition"] = THOST_FTDC_VC_CV
 
-        self.reqid += 1
-        self.reqOrderInsert(ctp_req, self.reqid)
-        order_id = f"{self.frontid}_{self.sessionid}_{self.order_ref}"
+        order_id = f"{self.frontid}_{self.sessionid}_{order_ref}"
         order = req._create_order_data(order_id, self.gateway_name)
         self.on_event(type=EVENT_ORDER, data=order)
+        self.reqid += 1
+        try:
+            ret = self.reqOrderInsert(ctp_req, self.reqid)
+        except Exception as exc:
+            rejected = req._create_order_data(order_id, self.gateway_name)
+            rejected.__set_hole__("status", Status.REJECTED)
+            self.on_event(type=EVENT_ORDER, data=rejected)
+            self.on_event(type=EVENT_ERROR, data={"detail": f"交易委托发送异常: {exc}"})
+            raise
+        if isinstance(ret, int) and not isinstance(ret, bool) and ret != 0:
+            rejected = req._create_order_data(order_id, self.gateway_name)
+            rejected.__set_hole__("status", Status.REJECTED)
+            self.on_event(type=EVENT_ORDER, data=rejected)
+            self.on_event(type=EVENT_ERROR, data={"ErrorID": ret, "detail": "交易委托发送失败"})
+            return ""
         return order.local_order_id
 
     def cancel_order(self, req: CancelRequest, **kwargs):
@@ -540,7 +581,7 @@ class BeeTdApi(TdApi, LoginRequired):
             "ActionFlag": THOST_FTDC_AF_Delete,
             "BrokerID": self.brokerid,
             "InvestorID": self.userid,
-            "ExchangeID": req.exchange.value
+            "ExchangeID": req.exchange.value if isinstance(req.exchange, Exchange) else req.exchange
         }
 
         self.reqid += 1
@@ -555,16 +596,20 @@ class BeeTdApi(TdApi, LoginRequired):
         self.product_info = info.get("product_info")
         subscribe_info = info.get("subscribe_topic", (0, 0))  # 默认采用(0, 0)的方式进行订阅
 
-        if not self.connect_required:
+        if not self._api_created:
             path = get_folder_path(
                 self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcTraderApi(str(path) + "\\Td")
+            self.createFtdcTraderApi(os.path.join(str(path), "Td"))
+            self._api_created = True
             self.subscribePrivateTopic(subscribe_info[0])
             self.subscribePublicTopic(subscribe_info[1])
             self.registerFront(info.get("td_address"))
             self.init()
-        else:
-            self.authenticate()
+        elif self.connect_required and not self.login_required:
+            if self.auth_code:
+                self.authenticate()
+            else:
+                self.login()
 
     def query_account(self):
         """
@@ -589,5 +634,4 @@ class BeeTdApi(TdApi, LoginRequired):
 
     def close(self):
         """"""
-        if self.connect_required:
-            self.exit()
+        close_native_api(self)

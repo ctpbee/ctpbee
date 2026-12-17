@@ -1,9 +1,14 @@
+import os
 from blinker import NamedSignal
 
 import ctpbee.signals
 from ctpbee.helpers import build_tick_datetime
 from .lib import *
-from ..func import get_folder_path
+from ..func import get_folder_path, close_native_api
+
+# 性能(2026-10-10): 与 ctp/md_api.py 同步 —— tick 信号为模块级单例,
+# 预绑定省去每个 tick 的 f-string + 两层属性查找
+_TICK_SIGNAL = ctpbee.signals.common_signals.tick_signal
 
 
 class MMdApi(MiniMdApi):
@@ -15,6 +20,7 @@ class MMdApi(MiniMdApi):
         self.gateway_name = "ctp_mini"
         self.reqid = 0
         self.app_signal = app_signal
+        self._api_created = False
         self.connect_status = False
         self.login_status = False
         self.subscribed = set()
@@ -29,9 +35,7 @@ class MMdApi(MiniMdApi):
 
     def on_event(self, type, data):
         if type == EVENT_TICK:
-            event = Event(type=type, data=data)
-            signal = getattr(ctpbee.signals.common_signals, f"{type}_signal")
-            signal.send(event)
+            _TICK_SIGNAL.send(Event(type=type, data=data))
         else:
             event = Event(type=type, data=data)
             signal: NamedSignal = getattr(self.app_signal, f"{type}_signal")
@@ -41,6 +45,7 @@ class MMdApi(MiniMdApi):
         """
         Callback when front server is connected.
         """
+        self.connect_status = True
         self.on_event(EVENT_LOG, "行情服务器连接成功")
         self.login()
 
@@ -48,6 +53,7 @@ class MMdApi(MiniMdApi):
         """
         Callback when front server is disconnected.
         """
+        self.connect_status = False
         self.login_status = False
         self.on_event(EVENT_LOG, f"行情服务器连接断开，原因{reason}")
 
@@ -55,11 +61,11 @@ class MMdApi(MiniMdApi):
         """
         Callback when user is logged in.
         """
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.login_status = True
             self.on_event(EVENT_LOG, "行情服务器登录成功")
 
-            for symbol in self.subscribed:
+            for symbol in list(self.subscribed):
                 self.subscribeMarketData(symbol)
             self.on_event(EVENT_LOG, "行情服务重新订阅")
         else:
@@ -73,7 +79,7 @@ class MMdApi(MiniMdApi):
 
     def onRspSubMarketData(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error or not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             return
 
         self.on_event(EVENT_ERROR, f"行情订阅失败: {error}")
@@ -102,6 +108,7 @@ class MMdApi(MiniMdApi):
             exchange=exchange,
             datetime=datetimed,
             name=symbol_name_map.get(symbol, "None"),
+            trading_day=str(data.get("TradingDay", "") or ""),
             volume=data["Volume"],
             last_price=data["LastPrice"],
             limit_up=data["UpperLimitPrice"],
@@ -148,17 +155,16 @@ class MMdApi(MiniMdApi):
         self.userid = info["userid"]
         self.password = info["password"]
         self.brokerid = info["brokerid"]
-        # If not connected, then start connection first.
-        if not self.connect_status:
+        # If not created, then create and start connection first.
+        if not self._api_created:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcMdApi(str(path) + "\\Md")
+            self.createFtdcMdApi(os.path.join(str(path), "Md"))
+            self._api_created = True
 
             self.registerFront(address)
             self.init()
-
-            self.connect_status = True
         # If already connected, then login immediately.
-        elif not self.login_status:
+        elif self.connect_status and not self.login_status:
             self.login()
 
     def login(self):
@@ -184,9 +190,19 @@ class MMdApi(MiniMdApi):
         self.subscribed.add(symbol)
         return result
 
+    def unsubscribe(self, symbol):
+        """
+        Unsubscribe tick data update.
+        """
+        result = None
+        if self.login_status and symbol in self.subscribed:
+            result = self.unSubscribeMarketData(symbol)
+        if symbol in self.subscribed:
+            self.subscribed.remove(symbol)
+        return result
+
     def close(self):
         """
         Close the connection.
         """
-        if self.connect_status:
-            self.exit()
+        close_native_api(self)

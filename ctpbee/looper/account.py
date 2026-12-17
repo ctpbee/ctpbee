@@ -23,8 +23,8 @@ import numpy as np
 from pandas import DataFrame
 
 from ctpbee.constant import TradeData, OrderData, Offset, Direction, AccountData, \
-    EVENT_WARNING
-from ctpbee.data_handle.local_position import LocalPositionManager
+    Status, EVENT_WARNING, EVENT_ORDER, EVENT_TRADE
+from ctpbee.data_handle.local_position import LocalPositionManager, _is_today_exchange
 import uuid
 
 
@@ -120,9 +120,11 @@ class Account:
     def margin(self):
         result = 0
         for x in self.position_manager.get_all_positions():
-            result += x["price"] * x["volume"] * self.get_size_from_map(
-                x["local_symbol"]) * self.get_margin_ration(
-                x["local_symbol"])
+            size = self.get_size_from_map(x["local_symbol"])
+            ratio = self.get_margin_ration(x["local_symbol"])
+            if size is None or ratio is None:
+                continue
+            result += x["price"] * x["volume"] * size * ratio
         return result
 
     @property
@@ -138,8 +140,10 @@ class Account:
     @property
     def to_object(self) -> AccountData:
         return AccountData._create_class(dict(accountid=self.account_id,
+                                              gateway_name="SIM",
                                               local_account_id=f"{self.account_id}.SIM",
                                               frozen=self.frozen,
+                                              available=self.available,
                                               balance=self.balance,
                                               ))
 
@@ -151,32 +155,34 @@ class Account:
     def float_pnl(self):
         result = 0
         for pos in self.position_manager.get_all_positions():
+            sym = pos["local_symbol"]
+            size = self.get_size_from_map(sym)
+            if size is None:
+                continue
+            last_price = self.interface.price_mapping.get(sym, pos["price"])
             if pos['direction'] == "long":
-                result += (self.interface.price_mapping[pos["local_symbol"]] - pos[
-                    "price"]) * pos["volume"] * self.get_size_from_map(
-                    pos["local_symbol"])
+                result += (last_price - pos["price"]) * pos["volume"] * size
             else:
-                result += (pos["price"] - self.interface.price_mapping[
-                    pos["local_symbol"]]) * pos["volume"] * self.get_size_from_map(
-                    pos["local_symbol"])
+                result += (pos["price"] - last_price) * pos["volume"] * size
         return result
 
     def get_code_float_pnl(self):
         """ 获取每个品种当时的浮动盈亏 """
         result = {}
         for pos in self.position_manager.get_all_positions():
+            sym = pos["local_symbol"]
+            size = self.get_size_from_map(sym)
+            if size is None:
+                continue
+            last_price = self.interface.price_mapping.get(sym, pos["price"])
             if pos['direction'] == "long":
-                pnl = (self.interface.price_mapping[pos["local_symbol"]] - pos[
-                    "price"]) * pos["volume"] * self.get_size_from_map(
-                    pos["local_symbol"])
+                pnl = (last_price - pos["price"]) * pos["volume"] * size
             else:
-                pnl = (pos["price"] - self.interface.price_mapping[
-                    pos["local_symbol"]]) * pos["volume"] * self.get_size_from_map(
-                    pos["local_symbol"])
-            if result.get(pos["local_symbol"]) is None:
-                result[pos["local_symbol"]] = pnl
+                pnl = (pos["price"] - last_price) * pos["volume"] * size
+            if result.get(sym) is None:
+                result[sym] = pnl
             else:
-                result[pos["local_symbol"]] += pnl
+                result[sym] += pnl
         return result
 
     def get_code_pnl(self):
@@ -191,7 +197,7 @@ class Account:
 
     @property
     def balance(self) -> float:
-        return self.available + self.margin
+        return self.available + self.margin + self.frozen_margin + self.frozen
 
     @property
     def available(self):
@@ -285,7 +291,8 @@ class Account:
                 else:
                     if data.order_id in self.short_frozen_margin.keys():  # 如果成交, 那么清除空头的保证金冻结
                         self.short_frozen_margin.pop(data.order_id)
-                self.turnover += data.volume * data.price
+                size = self.get_size_from_map(data.local_symbol)
+                self.turnover += data.volume * data.price * (size if size is not None else 1)
             else:
                 if data.direction == Direction.LONG:
                     pos = self.position_manager.get_position_by_ld(data.local_symbol, Direction.SHORT)
@@ -343,18 +350,26 @@ class Account:
 
     def clear_frozen(self):
         """ 撤单的时候应该要清除所有的单子 并同时清除保证金占用和手续费冻结 """
-        # for order in list(self.interface.pending.values()):
-        #     """ 结算后需要把未所有的单子撤掉 """
-        #     order.status = Status.CANCELLED
-        #     order.time.hour = 15
-        #     order.time.minute = 1
-        #     self.interface.on_event(EVENT_ORDER, order)
-
+        pending_orders = list(self.interface.pending.values())
         self.interface.pending.clear()
         self.frozen_fee.clear()
         self.long_frozen_margin.clear()
         self.short_frozen_margin.clear()
         self.position_manager.clear_frozen()
+        app = getattr(self.interface, "app", None)
+        recorder = getattr(app, "recorder", None)
+        if recorder is not None:
+            active_orders = getattr(recorder, "active_orders", None)
+            rec_orders = getattr(recorder, "orders", None)
+            for order in pending_orders:
+                order.__set_hole__("status", Status.CANCELLED)
+                if active_orders is not None:
+                    active_orders.pop(order.local_order_id, None)
+                if rec_orders is not None and order.local_order_id in rec_orders:
+                    rec_orders[order.local_order_id] = order
+            rec_pm = getattr(recorder, "position_manager", None)
+            if rec_pm is not None and hasattr(rec_pm, "clear_frozen"):
+                rec_pm.clear_frozen()
 
     def reset_attr(self):
         """ 重新设置属性 """
@@ -411,20 +426,38 @@ class Account:
                 return False, "此合约上无仓位"
 
             if order.direction == Direction.LONG:
-                if order.volume > poss.short_pos:
+                if order.offset == Offset.CLOSETODAY:
+                    avail = poss.short_td - poss.short_td_frozen
+                elif order.offset == Offset.CLOSEYESTERDAY or (
+                        order.offset == Offset.CLOSE and _is_today_exchange(poss.exchange)):
+                    avail = poss.short_yd - poss.short_yd_frozen
+                else:
+                    avail = poss.short_available
+                if order.volume > avail:
                     """ 仓位不足 """
-                    return False, f"平空头仓位不足 {order.local_symbol} volume: {order.volume}  持仓量: {poss.short_pos}"
+                    return False, f"平空头仓位不足 {order.local_symbol} volume: {order.volume}  可用持仓量: {avail}"
                 else:
                     return True, None
             else:
-                if order.volume > poss.long_pos:
-                    return False, f"平多头仓位不足 {order.local_symbol} volume: {order.volume}  持仓量: {poss.long_pos}"
+                if order.offset == Offset.CLOSETODAY:
+                    avail = poss.long_td - poss.long_td_frozen
+                elif order.offset == Offset.CLOSEYESTERDAY or (
+                        order.offset == Offset.CLOSE and _is_today_exchange(poss.exchange)):
+                    avail = poss.long_yd - poss.long_yd_frozen
+                else:
+                    avail = poss.long_available
+                if order.volume > avail:
+                    return False, f"平多头仓位不足 {order.local_symbol} volume: {order.volume}  可用持仓量: {avail}"
                 else:
                     return True, None
         order_amount = order.price * order.volume * self.get_size_from_map(
             order.local_symbol) * self.get_margin_ration(
             order.local_symbol)
-        if self.available < order_amount or self.available < 0:
+        try:
+            order_fee = self.get_commission(order)
+        except (KeyError, TypeError):
+            order_fee = 0
+        if self.available < order_amount + order_fee or self.available < 0:
             """ 可用不足"""
             return False, f"资金可用不足, 当前可用: {self.available} 当前冻结保证金: {self.frozen_margin}"
         return True, None
@@ -461,6 +494,26 @@ class Account:
         if self.available < 0:
             self.logger.info("你的可用不足, 进行减仓")
             self.close_position_by_amount(abs(self.available), self.interface.price_mapping)
+            if self.interface.pending:
+                forced_orders = list(self.interface.pending.values())
+                self.interface.pending.clear()
+                forced_fills = []
+                for active_order in forced_orders:
+                    trade = self.interface._generate_trade_data_from_order(active_order)
+                    fill_price = active_order.price or self.interface.price_mapping.get(active_order.local_symbol, 0)
+                    trade.__set_hole__("price", fill_price)
+                    self.update_trade(trade)
+                    self.interface.traded_order_mapping[trade.order_id] = trade
+                    self.interface.today_volume += active_order.volume
+                    active_order.__set_hole__("traded", active_order.volume)
+                    active_order.__set_hole__("status", Status.ALLTRADED)
+                    self.position_manager.update_order(active_order)
+                    forced_fills.append((active_order, trade))
+                for active_order, trade in forced_fills:
+                    self.interface.on_event(EVENT_ORDER, data=active_order)
+                    self.interface.on_event(EVENT_TRADE, data=trade)
+                if self.interface.pending:
+                    self.clear_frozen()
 
         p = AliasDayResult(
             **{"balance": self.balance,
@@ -504,15 +557,14 @@ class Account:
     def update_params(self, params: dict):
         """ 更新本地账户回测参数 """
         for i, v in params.items():
-            if i == "initial_capital" and not self.init:
-                self.pre_balance = v
-                self.initial_capital = v
-                self.long_balance = v
-                self.short_balance = v
-                self.init = True
+            if i == "initial_capital":
+                if not self.init:
+                    self.pre_balance = v
+                    self.initial_capital = v
+                    self.long_balance = v
+                    self.short_balance = v
+                    self.init = True
                 continue
-            else:
-                pass
             setattr(self, i, v)
 
     @property
@@ -542,11 +594,20 @@ class Account:
 
     def _cal_result(self, df: DataFrame) -> dict:
         result = dict()
-        df["return"] = (df["balance"] / df["balance"].shift(1) - 1).fillna(0)
-        df["high_level"] = (
-            df["balance"].rolling(
-                min_periods=1, window=len(df), center=False).max()
-        )
+        prev_balance = df["balance"].shift(1)
+        if self.initial_capital > 0:
+            prev_balance = prev_balance.fillna(self.initial_capital)
+            df["return"] = df["balance"] / prev_balance - 1
+            df["high_level"] = np.maximum(
+                self.initial_capital,
+                df["balance"].rolling(min_periods=1, window=len(df), center=False).max(),
+            )
+        else:
+            df["return"] = (df["balance"] / prev_balance - 1).fillna(0)
+            df["high_level"] = (
+                df["balance"].rolling(
+                    min_periods=1, window=len(df), center=False).max()
+            )
         df["draw_down"] = df["balance"] - df["high_level"]
         df["dd_percent"] = df["draw_down"] / df["high_level"] * 100
         result['initial_capital / 初始资金'] = self.initial_capital
@@ -608,9 +669,10 @@ def shape_cal(rt):
         print("boom 计算几何平均数存在负数, 本次计算出错 作废")
         return 0, 0, 0, 0
     annual_return = str(round(profit_ratio * 100, 2)) + "%"
-    volatility = str(round(rt.std() * 100, 2)) + "%"
-    return_std = str(round(by_year_return_std * 100, 2)) + "%"
-    if by_year_return_std != 0:
+    rt_std = rt.std()
+    volatility = "0.0%" if np.isnan(rt_std) else str(round(rt_std * 100, 2)) + "%"
+    return_std = "0.0%" if np.isnan(by_year_return_std) else str(round(by_year_return_std * 100, 2)) + "%"
+    if not np.isnan(by_year_return_std) and by_year_return_std != 0:
         shape = (profit_ratio - 2.5 / 100) / by_year_return_std
     else:
         shape = "计算出错"

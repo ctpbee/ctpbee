@@ -1,5 +1,6 @@
+import shlex
+import subprocess
 import click
-import os
 
 
 @click.group()
@@ -8,21 +9,33 @@ def cli():
 
 
 def exec_command(password, command):
-    if password is None:
-        pass
+    args = shlex.split(command) if isinstance(command, str) else list(command)
+    if password is not None:
+        click.echo(f"exec: sudo {command}")
+        subprocess.run(
+            ["sudo", "-S", *args],
+            input=f"{password}\n",
+            universal_newlines=True,
+            check=True,
+        )
     else:
-        command = 'echo %s|sudo -S %s' % (password, command)
-    click.echo(f"exec: {command}")
-    os.system(command)
+        click.echo(f"exec: {command}")
+        subprocess.run(args, check=True)
 
 
 def append_text_to_locale(password, text):
     if password is not None:
-        command = f'echo {password} | sudo -S echo  {text} | sudo tee -a /etc/locale.gen'
+        click.echo(f"exec: sudo append {text!r} to /etc/locale.gen")
+        subprocess.run(
+            ["sudo", "-S", "sh", "-c", 'printf "%s\\n" "$1" >> /etc/locale.gen', "_", text],
+            input=f"{password}\n",
+            universal_newlines=True,
+            check=True,
+        )
     else:
-        command = f'echo {text} | tee -a /etc/locale.gen'
-    click.echo(f"exec: {command}")
-    os.system(command)
+        click.echo(f"exec: append {text!r} to /etc/locale.gen")
+        with open("/etc/locale.gen", "a", encoding="utf-8") as f:
+            f.write(f"{text}\n")
 
 
 @click.command()

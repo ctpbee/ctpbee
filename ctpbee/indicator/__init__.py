@@ -9,7 +9,7 @@ import numpy as np
 
 
 def read_indicator_from_data():
-    raise NotImplemented
+    raise NotImplementedError
 
 
 class Indicator:
@@ -17,4 +17,4 @@ class Indicator:
         self._n = n
 
     def flush(self):
-        raise NotImplemented
+        raise NotImplementedError

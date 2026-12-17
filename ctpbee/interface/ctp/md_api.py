@@ -6,6 +6,11 @@ from ctpbee.interface.func import *
 
 from .lib import *
 
+# 性能(2026-10-10): tick 是每行情一次的热路径, 旧 on_event 在每个 tick 上
+# f-string + 两层属性查找解析信号对象; 该对象是模块级单例、进程内不变,
+# 预先绑定。connect/disconnect 语义不受影响(绑定的是同一个信号对象)。
+_TICK_SIGNAL = ctpbee.signals.common_signals.tick_signal
+
 
 class BeeMdApi(MdApi):
     """"""
@@ -18,6 +23,7 @@ class BeeMdApi(MdApi):
 
         self.reqid = 0
         self.app_signal = app_signal
+        self._api_created = False
         self.connect_status = False
         self.login_status = False
         self.subscribed = set()
@@ -32,9 +38,7 @@ class BeeMdApi(MdApi):
 
     def on_event(self, type, data):
         if type == EVENT_TICK:
-            event = Event(type=type, data=data)
-            signal = getattr(ctpbee.signals.common_signals, f"{type}_signal")
-            signal.send(event)
+            _TICK_SIGNAL.send(Event(type=type, data=data))
         else:
             event = Event(type=type, data=data)
             signal: NamedSignal = getattr(self.app_signal, f"{type}_signal")
@@ -60,11 +64,11 @@ class BeeMdApi(MdApi):
         """
         Callback when user is logged in.
         """
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.login_status = True
             self.on_event(type=EVENT_LOG, data="行情服务器登录成功")
 
-            for symbol in self.subscribed:
+            for symbol in list(self.subscribed):
                 self.subscribeMarketData(symbol)
         else:
             error["detail"] = "行情登录失败"
@@ -74,15 +78,17 @@ class BeeMdApi(MdApi):
         """
         Callback when error occured.
         """
-        error['detail'] = "行情接口报错"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error) if error else {}
+        err['detail'] = "行情接口报错"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRspSubMarketData(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error or not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             return
-        error['detail'] = "行情订阅失败"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error)
+        err['detail'] = "行情订阅失败"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRtnDepthMarketData(self, data: dict):
         """
@@ -156,14 +162,15 @@ class BeeMdApi(MdApi):
         self.password = info['password']
         self.brokerid = info['brokerid']
 
-        # If not connected, then start connection first.
-        if not self.connect_status:
+        # If not created, then create and start connection first.
+        if not self._api_created:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
-            self.createFtdcMdApi(str(path) + "\\Md")
+            self.createFtdcMdApi(os.path.join(str(path), "Md"))
+            self._api_created = True
             self.registerFront(info['md_address'])
             self.init()
         # If already connected, then login immediately.
-        elif not self.login_status:
+        elif self.connect_status and not self.login_status:
             self.login()
 
     def login(self):
@@ -201,5 +208,4 @@ class BeeMdApi(MdApi):
         """
         Close the connection.
         """
-        if self.connect_status:
-            self.exit()
+        close_native_api(self)

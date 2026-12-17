@@ -5,8 +5,6 @@ todo: 优化数据访问速度
 --------- >
 """
 from datetime import datetime
-from itertools import chain
-from typing import Iterable, Tuple, Sized, Generator
 
 # data_api 是未随 ctpbee 开源的可选数据包(见 app.add_basic_info 的 todo),
 # 来自它的实体需要在回放时转成内部的 Bumblebee。
@@ -41,21 +39,23 @@ def data_api_types() -> tuple:
 
 class Bumblebee(dict):
     """  """
-    __slots__ = ['last_price', 'datetime', 'open_price', "high_price", "low_price", "close_price", "volume", "type",
-                 "ask_price_1", "bid_price_1"]
-    __getattr__ = dict.__getitem__
+    __slots__ = ()
     __setattr__ = dict.__setitem__
     __delattr__ = dict.__delitem__
-    __getattribute__ = dict.get
 
     datetime_type = "datetime"
 
+    def __getattr__(self, item):
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        return self.get(item)
+
     def __init__(self, **kwargs):
-        if "last_price" in kwargs:
+        super().__init__(**kwargs)
+        if kwargs.get("last_price") is not None:
             self['type'] = "tick"
         else:
             self['type'] = "bar"
-        super().__init__(**kwargs)
         # 需要在此处自动转换datetime数据类型
         self.datetime = Bumblebee.covert_datetime(self.datetime)
 
@@ -64,69 +64,92 @@ class Bumblebee(dict):
         """
         此函数接受三种格式的数据转换过程
         :param datetime_data  str/int
+
+        性能(2026-10-10 审查): 回测每根 bar 都要走一次此处。字符串日期的
+        strptime 实测 ~3.3µs, 手工拆分只要 ~0.4µs。快路径只接受严格的
+        "YYYY-MM-DD HH:MM:SS" 形态(含单数字段, 与 strptime 的宽松行为
+        一致); 其余任何输入(带 .%f 微秒 / 怪异格式 / 越界字段)原样落回
+        下面的双 strptime 旧逻辑, 值与异常都与旧实现完全一致。
         """
         if isinstance(datetime_data, datetime):
             return datetime_data
         if isinstance(datetime_data, str):
             """ 支持.f 或者非.f的构建 """
             try:
-                return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S")
+                day, tim = datetime_data.split(" ")
+                y, mo, d = day.split("-")
+                h, mi, s = tim.split(":")
+                # 门卫(与 strptime 的接受集合精确重合): %Y 恰好 4 位数字
+                # (\d\d\d\d 接受全角数字, int() 同样接受); 其余字段为
+                # 1-2 位【ASCII】数字 —— strptime 的 %m/%d/%H/%M/%S 用
+                # [0-9] 字符类, 全角数字会被拒绝, 而 int()/isdigit() 都
+                # 放过它们。int() 还接受 '20_6'/' 1' 等, isdigit 放过
+                # 上标; 数值范围(月13/分61/日0)由 datetime() 构造器校验,
+                # 越界落回旧链。任何不符原样落回下面的双 strptime。
+                if not (len(y) == 4 and y.isdigit()
+                        and all(f.isascii() and len(f) in (1, 2) and f.isdigit()
+                                for f in (mo, d, h, mi, s))):
+                    raise ValueError("non-strptime-shaped datetime field")
+                return datetime(int(y), int(mo), int(d), int(h), int(mi), int(s))
             except Exception:
-                return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S.%f")
-        if isinstance(datetime_data, int):
+                try:
+                    return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S.%f")
+        if isinstance(datetime_data, (int, float)) and not isinstance(datetime_data, bool):
             """
-            判断s/us/ns的转换
+            判断s/ms/us/ns的转换
             """
-            return datetime.fromtimestamp(datetime_data)
+            ts = datetime_data
+            abs_ts = abs(ts)
+            if abs_ts >= 1e17:
+                ts = ts / 1e9
+            elif abs_ts >= 1e14:
+                ts = ts / 1e6
+            elif abs_ts >= 1e11:
+                ts = ts / 1e3
+            return datetime.fromtimestamp(ts)
+        raise ValueError(f"不支持的时间格式: {datetime_data!r}")
 
 
 class VessData:
     def __init__(self, *data):
         self.inner_data = {}
         self.init_flag = False
-        self.data: Tuple[Iterable, Sized] = data
+        self.data = data
         self.the_buffer = {}
         self.product_type = "future"
-        if not isinstance(data, Iterable):
-            raise ValueError("数据应为可迭代的数据")
-        # 数据供应商默认设置为ctpbee
-        # try:
-        #     from data_api import Tick, Kline
-        #     self.data_provider = "ctpbee"
-        #     try:
-        #         for i in data:
-        #             if isinstance(i, Generator):
-        #                 temp = next(i)
-        #                 self.data_type = temp.type
-        #                 self.the_buffer[temp.local_symbol] = temp
-        #                 self.inner_data[temp.local_symbol] = i
-        #             else:
-        #                 temp = next(chain(i))
-        #                 self.data_type = temp.type
-        #                 self.the_buffer[temp.local_symbol] = temp
-        #                 self.inner_data[temp.local_symbol] = chain(i)
-        #         self.init_flag = True
-        #     except Exception:
-        #         raise ValueError("数据格式不合法")
-        # except ModuleNotFoundError:
         self.data_provider = "ctpbee"
-        # 数据类型默认设置为tick
-        # 默认的产品类型
-
-        # 应该是个生成器
-        """ 根据每个data """
-        self.data_type = Bumblebee(**data[0][0]).type
-        try:
-            for i in data:
-                self.inner_data[i[0]["local_symbol"]] = chain(map(lambda x: Bumblebee(**x), i))
-            self.init_flag = True
-        except Exception:
-            raise ValueError("数据格式不合法")
+        self.data_type = None
         self.slice = 0
-        self.the_buffer = {}
-        for x in self.inner_data:
-            origin = next(self.inner_data[x])
-            self.the_buffer[origin.local_symbol] = origin
+        try:
+            def _normalize_row(value):
+                if isinstance(value, Bumblebee):
+                    return value
+                if isinstance(value, dict):
+                    return Bumblebee(**value)
+                api_types = data_api_types()
+                if api_types and isinstance(value, api_types):
+                    return value
+                return Bumblebee(**value)
+
+            for source in data:
+                stream = map(_normalize_row, source)
+                first = next(stream, None)
+                if first is None:
+                    continue
+                symbol = first["local_symbol"] if isinstance(first, dict) else first.local_symbol
+                if symbol in self.inner_data:
+                    raise ValueError("duplicate data source for " + symbol)
+                self.inner_data[symbol] = stream
+                self.the_buffer[symbol] = first
+                if self.data_type is None:
+                    self.data_type = first.type if hasattr(first, "type") else None
+        except (TypeError, KeyError, ValueError, AttributeError) as exc:
+            raise ValueError("数据格式不合法: " + str(exc)) from exc
+        if not self.the_buffer:
+            raise ValueError("回测数据不能为空")
+        self.init_flag = True
 
     @property
     def last_bar(self):
@@ -135,16 +158,19 @@ class VessData:
         先找到实现数据时间探针
         每次pop第一个时间轴最小的data_entity。
         """
-        ax = min([x.datetime for x in self.the_buffer.values()])
-        for key, value in self.the_buffer.items():
-            if ax == value.datetime:
-                """ 如果找到了值相等  那么更新里面的值 """
-                nx = value
-                self.the_buffer[key] = next(self.inner_data[key])
-                if isinstance(nx, data_api_types()):
-                    """ data_api 的实体需要转换成内部的 Bumblebee 表示 """
-                    return nx.to_bumblebee()
-                return nx
+        if not self.the_buffer:
+            raise StopIteration
+        key, current = min(self.the_buffer.items(), key=lambda item: item[1].datetime)
+        try:
+            self.the_buffer[key] = next(self.inner_data[key])
+        except StopIteration:
+            # Exhausting one source must still deliver its final row and leave
+            # the remaining sources available for chronological replay.
+            del self.the_buffer[key]
+            del self.inner_data[key]
+        if isinstance(current, data_api_types()):
+            return current.to_bumblebee()
+        return current
 
     def __next__(self):
         """
@@ -157,7 +183,7 @@ class VessData:
         return self.last_bar
 
     def __iter__(self):
-        return iter(self.inner_data)
+        return self
 
     @property
     def type(self):

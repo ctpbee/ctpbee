@@ -13,6 +13,7 @@ import os
 import queue
 import sys
 from collections import OrderedDict
+from threading import Lock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -36,6 +37,7 @@ class FakeRedis:
         if self.fail:
             raise RuntimeError("redis down")
         self.published.append((channel, payload))
+        return 1
 
 
 class FakeAction:
@@ -59,6 +61,9 @@ def make_dispatcher(tick_queue_max=4):
     d.order_key_map = OrderedDict()
     d._tick_queue = queue.Queue(maxsize=tick_queue_max)
     d._tick_dropped = 0
+    d._tick_skipped = 0
+    d._tick_subscribers = 1
+    d._tick_lock = Lock()
     d._closed = False
     d._ORDER_MAP_MAX = 3
     d.order_up_kernel = "up"

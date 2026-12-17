@@ -3,7 +3,7 @@
 
 import os
 import sys
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from datetime import datetime, date
 from enum import Enum
 from logging import INFO
@@ -199,8 +199,12 @@ class Entity:
             self.__post_init__()
 
     def __init_subclass__(cls, **kwargs):
-        cls.__dict__['__annotations__']['gateway_name'] = str
-        cls.__dict__['__annotations__']['local_symbol'] = str
+        ann = cls.__dict__.get('__annotations__')
+        if ann is None:
+            cls.__annotations__ = ann = {}
+        ann['gateway_name'] = str
+        if cls.__name__ not in ('AccountData', 'LogData'):
+            ann['local_symbol'] = str
 
     def __repr__(self):
         mat = []
@@ -222,7 +226,8 @@ class Entity:
         return args
 
     def _serialize(self, data):
-        for key, value in data:
+        items = data.items() if isinstance(data, dict) else data
+        for key, value in items:
             setattr(self, key, value)
 
     def _to_dict(self) -> dict:
@@ -260,7 +265,12 @@ class Entity:
 
     def _asdict(self):
         """ 转换为字典 里面会有enum """
-        return asdict(self)
+        temp = {}
+        for x in dir(self):
+            if x.startswith("_") or x.startswith("create"):
+                continue
+            temp[x] = getattr(self, x)
+        return temp
 
 
 @dataclass(init=False, repr=False)
@@ -298,7 +308,8 @@ class BaseRequest:
         return args
 
     def _serialize(self, data):
-        for key, value in data:
+        items = data.items() if isinstance(data, dict) else data
+        for key, value in items:
             setattr(self, key, value)
 
     def _to_dict(self) -> dict:
@@ -315,7 +326,12 @@ class BaseRequest:
 
     def _asdict(self):
         """ 转换为字典 里面会有enum """
-        return asdict(self)
+        temp = {}
+        for x in dir(self):
+            if x.startswith("_") or x.startswith("create"):
+                continue
+            temp[x] = getattr(self, x)
+        return temp
 
 
 class TickData(Entity):
@@ -375,11 +391,14 @@ class TickData(Entity):
         """"""
         l = getattr(self, "local_symbol", None)
         if l is not None:
-            setattr(self, "symbol", l.split(".")[0])
-            setattr(self, "exchange", l.split(".")[1])
+            # 单次 split(旧实现 split 了两遍, 结果相同); 若已显式传入
+            # Exchange 枚举(如 jsond 反序列化往返), 保留枚举不被字符串覆写
+            parts = l.split(".")
+            self.__dict__["symbol"] = parts[0]
+            if not isinstance(self.__dict__.get("exchange"), Exchange):
+                self.__dict__["exchange"] = parts[1]
         else:
-
-            self.local_symbol = f"{self.symbol}.{self.exchange.value}"
+            self.local_symbol = f"{self.symbol}.{_exchange_code(self.exchange)}"
 
 
 class BarData(Entity):
@@ -403,8 +422,11 @@ class BarData(Entity):
         """"""
         l = getattr(self, "local_symbol", None)
         if l is not None:
-            setattr(self, "symbol", l.split(".")[0])
-            setattr(self, "exchange", l.split(".")[1])
+            # 单次 split(旧实现 split 了两遍, 结果相同); 保留显式传入的 Exchange 枚举
+            parts = l.split(".")
+            self.__dict__["symbol"] = parts[0]
+            if not isinstance(self.__dict__.get("exchange"), Exchange):
+                self.__dict__["exchange"] = parts[1]
         else:
             self.local_symbol = f"{self.symbol}.{_exchange_code(self.exchange)}"
 
@@ -427,7 +449,7 @@ class OrderData(Entity):
     traded: float = 0
     status: Status = Status.SUBMITTING
     time: str = ""
-    is_local = True
+    is_local: bool = True
 
     def __post_init__(self):
         """"""
@@ -471,7 +493,7 @@ class TradeData(Entity):
     volume: float = 0
     time: str = ""
     order_time: str = ""
-    is_local = True
+    is_local: bool = True
 
     def __post_init__(self):
         """"""
@@ -530,7 +552,8 @@ class LogData(Entity):
 
     def __post_init__(self):
         """"""
-        self.time = datetime.now()
+        if self.time is None:
+            self.time = datetime.now()
 
 
 class LastData(Entity):
@@ -542,7 +565,7 @@ class LastData(Entity):
     last_price: float
 
     def __post_init__(self):
-        self.local_symbol = f"{self.symbol}.{self.exchange.value}"
+        self.local_symbol = f"{self.symbol}.{_exchange_code(self.exchange)}"
 
 
 class ContractData(Entity):
@@ -586,7 +609,7 @@ class ContractData(Entity):
 
     def __post_init__(self):
         """"""
-        self.local_symbol = f"{self.symbol}.{self.exchange.value}"
+        self.local_symbol = f"{self.symbol}.{_exchange_code(self.exchange)}"
 
 
 @dataclass
@@ -608,7 +631,7 @@ class SubscribeRequest(BaseRequest):
 
     def __post_init__(self):
         """"""
-        self.local_symbol = f"{self.symbol}.{self.exchange.value}"
+        self.local_symbol = f"{self.symbol}.{_exchange_code(self.exchange)}"
 
 
 class OrderRequest(BaseRequest):

@@ -47,10 +47,14 @@ class TagDataClass(PollenTag):
         :param data:
         :return:
         """
-        attrs = set(data.keys())
-        if len(attrs) < 1: return None
+        attrs = frozenset(data.keys())
+        if len(attrs) < 1:
+            return None
         for cls_name, cls_attr in self.proxy.data_class_store.items():
             if attrs == cls_attr:
+                return cls_name
+        for cls_name, schemas in self.proxy._extra_class_schemas.items():
+            if schemas and attrs in schemas:
                 return cls_name
         return None
 
@@ -62,7 +66,7 @@ class TagDataClass(PollenTag):
         """
         tag_dict = self.proxy.default_tags[TAG_DICT]
         res = data._to_dict()
-        self.proxy.update_data_class_store(data)  # 更新
+        self.proxy.update_data_class_store(data, keys=res.keys())  # 更新
         return tag_dict.to_json(res)
 
     def to_pollen(self, data: list):
@@ -104,44 +108,67 @@ class TagDict(PollenTag):
 
     def to_json(self, data: dict):
         """
-        分解dict,逐项查找替换
+        分解dict,逐项查找替换(构造新字典, 不原地篡改调用方数据)
         :param data:
         :return:
         """
-        if data is None: return
-        for k in list(data.keys()):
-            key_ok = value_ok = False
-            for tag in self.proxy.default_tags.values():
-                """顺序很重要;先value"""
-                if not value_ok and tag.check(data[k]):
-                    data[k] = tag.to_json(data[k])
-                    value_ok = True
-                if not key_ok and tag.check(k):
-                    data[tag.to_json(k)] = data.pop(k)
-                    key_ok = True
-        return data
+        if data is None:
+            return None
+        result = {}
+        for k, v in data.items():
+            v_tag = self.proxy.find_tag(v)
+            new_v = v_tag.to_json(v) if v_tag else v
+            k_tag = self.proxy.find_tag(k)
+            new_k = k_tag.to_json(k) if k_tag else k
+            result[new_k] = new_v
+        return result
 
     def to_pollen(self, data):
         """
-        分解dict,逐项查找替换
+        分解dict,逐项查找替换(构造新字典, 不原地篡改调用方数据)
         :param data:
         :return:
         """
-        if data is None: return
+        if data is None:
+            return None
         tag_dataclass = self.proxy.default_tags[TAG_DATACLASS]
         cls_name = tag_dataclass.match_data_class(data)
-        for k in list(data.keys()):
-            key_ok = value_ok = False
-            for tag in self.proxy.default_tags.values():
-                if not value_ok and tag.check(data[k]):
-                    data[k] = tag.to_pollen(data[k])
+        field_types = {}
+        if cls_name is not None:
+            for base in reversed(cls_name.__mro__):
+                field_types.update(getattr(base, "__annotations__", {}))
+        result = {}
+        for k, val in data.items():
+            value_ok = False
+            new_v = val
+            if cls_name is not None and isinstance(val, str) and k in field_types:
+                ann = field_types[k]
+                if isinstance(ann, type) and issubclass(ann, Enum):
+                    try:
+                        new_v = ann(val)
+                    except ValueError:
+                        new_v = val
                     value_ok = True
-                if not key_ok and tag.check(k):
-                    data[tag.to_pollen(k)] = data.pop(k)
-                    key_ok = True
+                elif ann is str:
+                    value_ok = True
+                elif ann is datetime:
+                    dt = self.proxy.default_tags[TAG_DATETIME].to_pollen(val)
+                    if dt is not None:
+                        new_v = dt
+                    value_ok = True
+            if not value_ok:
+                v_tag = self.proxy.find_tag(val)
+                if v_tag:
+                    new_v = v_tag.to_pollen(val)
+            if cls_name is not None:
+                new_k = k
+            else:
+                k_tag = self.proxy.find_tag(k)
+                new_k = k_tag.to_pollen(k) if k_tag else k
+            result[new_k] = new_v
         if cls_name:
-            return tag_dataclass.to_pollen([cls_name, data])
-        return data
+            return tag_dataclass.to_pollen([cls_name, result])
+        return result
 
 
 class TagList(PollenTag):
@@ -152,34 +179,26 @@ class TagList(PollenTag):
 
     def to_json(self, data):
         """
-        遍历list
+        遍历list(构造新列表, 不原地篡改调用方数据)
         :param data:
         :return:
         """
-        if data is None: return
-        size = len(data)
-        i = 0
-        while i < size:
-            li = data[i]
-            for tag in self.proxy.default_tags.values():
-                if tag.check(li):
-                    data[i] = tag.to_json(li)
-                    break
-            i += 1
-        return data
+        if data is None:
+            return None
+        out = []
+        for li in data:
+            tag = self.proxy.find_tag(li)
+            out.append(tag.to_json(li) if tag else li)
+        return out
 
     def to_pollen(self, data):
-        if data is None: return
-        size = len(data)
-        i = 0
-        while i < size:
-            li = data[i]
-            for tag in self.proxy.default_tags.values():
-                if tag.check(li):
-                    data[i] = tag.to_pollen(li)
-                    break
-            i += 1
-        return data
+        if data is None:
+            return None
+        out = []
+        for li in data:
+            tag = self.proxy.find_tag(li)
+            out.append(tag.to_pollen(li) if tag else li)
+        return out
 
 
 class TagTuple(PollenTag):
@@ -189,21 +208,22 @@ class TagTuple(PollenTag):
         return isinstance(data, tuple)
 
     def to_json(self, data):
-        if data is None: return
-        temp = list(data)
-        size = len(data)
-        i = 0
-        while i < size:
-            li = data[i]
-            for tag in self.proxy.default_tags.values():
-                if tag.check(li):
-                    temp[i] = tag.to_json(li)
-                    break
-            i += 1
-        return tuple(temp)
+        if data is None:
+            return None
+        out = []
+        for li in data:
+            tag = self.proxy.find_tag(li)
+            out.append(tag.to_json(li) if tag else li)
+        return tuple(out)
 
     def to_pollen(self, data):
-        pass
+        if data is None:
+            return None
+        out = []
+        for li in data:
+            tag = self.proxy.find_tag(li)
+            out.append(tag.to_pollen(li) if tag else li)
+        return tuple(out)
 
 
 class TagSet(PollenTag):
@@ -213,7 +233,13 @@ class TagSet(PollenTag):
         return isinstance(data, set)
 
     def to_json(self, data):
-        return list(data)
+        if data is None:
+            return None
+        out = []
+        for li in data:
+            tag = self.proxy.find_tag(li)
+            out.append(tag.to_json(li) if tag else li)
+        return out
 
     def to_pollen(self, data):
         return data
@@ -221,15 +247,15 @@ class TagSet(PollenTag):
 
 class TagDatetime(PollenTag):
     tag = TAG_DATETIME
-    patternForTimef = r'\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}.\d+'
-    patternForTime = r'\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}'
+    patternForTimef = r'^\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}\.\d+$'
+    patternForTime = r'^\d{4}-\d{1,2}-\d{1,2}\s\d{1,2}:\d{1,2}:\d{1,2}$'
 
     def check(self, data):
         return isinstance(data, datetime)
 
     def to_json(self, data):
         if data is None: return
-        if data.microsecond != 500000:
+        if data.microsecond == 0:
             time_str = datetime.strftime(data, '%Y-%m-%d %H:%M:%S')
         else:
             time_str = datetime.strftime(data, '%Y-%m-%d %H:%M:%S.%f')
@@ -251,6 +277,9 @@ class TagBytes(PollenTag):
 
     def to_json(self, data):
         return data.decode()
+
+    def to_pollen(self, data):
+        return data
 
 
 class TagNum(PollenTag):
