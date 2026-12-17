@@ -1,5 +1,6 @@
 import json
 from collections import defaultdict
+from threading import Lock
 
 from ctpbee.constant import enums, data_class, request_class
 from ctpbee.jsond.tag import tags
@@ -53,6 +54,8 @@ class ProxyPollen(Mether):
     enum_store = dict()
 
     data_class_store = defaultdict(set)
+    _extra_class_schemas = {}
+    _schema_lock = Lock()
     data_base_class = None
     request_base_class = None
     tags = tags
@@ -72,6 +75,7 @@ class ProxyPollen(Mether):
                     continue
                 attribute.add(c)
             self.data_class_store[cls] = attribute
+            self._extra_class_schemas[cls] = ()
 
     @classmethod
     def labeling(self, tags: list):
@@ -121,16 +125,28 @@ class ProxyPollen(Mether):
         self.request_base_class = request_class[0].__bases__
 
     @classmethod
-    def update_data_class_store(self, data):
+    def update_data_class_store(self, data, keys=None):
         """
-        在dumps时将类实例的全部属性覆盖模糊获取的属性,提高精确性
+        在dumps时记录类实例的属性集合, 兼容不同适配器可能带有不同扩展字段的对象,
+        使用不可变元组 + 锁保证并发线程安全, 不覆盖初始注解集合。
         :param data:  Dataclass或RequestClass实例
+        :param keys:  可选的字段键集合(避免重复调用 _to_dict)
         :return:
         """
-        cls_name = data.__class__.__name__
-        for c in list(self.data_class_store.keys()):
-            if c.__name__ == cls_name:
-                self.data_class_store[c] = set(data._to_dict().keys())
+        cls = data.__class__
+        base_schema = self.data_class_store.get(cls)
+        if base_schema is None:
+            return
+        schema = frozenset(keys if keys is not None else data._to_dict().keys())
+        if schema == base_schema:
+            return
+        existing = self._extra_class_schemas.get(cls, ())
+        if schema in existing:
+            return
+        with self._schema_lock:
+            existing = self._extra_class_schemas.get(cls, ())
+            if schema not in existing:
+                self._extra_class_schemas[cls] = existing + (schema,)
 
     @classmethod
     def find_tag(cls, value):

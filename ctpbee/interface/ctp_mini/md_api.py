@@ -61,11 +61,11 @@ class MMdApi(MiniMdApi):
         """
         Callback when user is logged in.
         """
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.login_status = True
             self.on_event(EVENT_LOG, "行情服务器登录成功")
 
-            for symbol in self.subscribed:
+            for symbol in list(self.subscribed):
                 self.subscribeMarketData(symbol)
             self.on_event(EVENT_LOG, "行情服务重新订阅")
         else:
@@ -79,7 +79,7 @@ class MMdApi(MiniMdApi):
 
     def onRspSubMarketData(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error or not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             return
 
         self.on_event(EVENT_ERROR, f"行情订阅失败: {error}")
@@ -155,18 +155,16 @@ class MMdApi(MiniMdApi):
         self.userid = info["userid"]
         self.password = info["password"]
         self.brokerid = info["brokerid"]
-        # If not connected, then start connection first.
-        if not self.connect_status:
+        # If not created, then create and start connection first.
+        if not self._api_created:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcMdApi(os.path.join(str(path), "Md"))
             self._api_created = True
 
             self.registerFront(address)
             self.init()
-
-            self.connect_status = True
         # If already connected, then login immediately.
-        elif not self.login_status:
+        elif self.connect_status and not self.login_status:
             self.login()
 
     def login(self):

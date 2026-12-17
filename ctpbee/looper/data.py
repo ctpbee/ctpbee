@@ -39,21 +39,23 @@ def data_api_types() -> tuple:
 
 class Bumblebee(dict):
     """  """
-    __slots__ = ['last_price', 'datetime', 'open_price', "high_price", "low_price", "close_price", "volume", "type",
-                 "ask_price_1", "bid_price_1"]
-    __getattr__ = dict.__getitem__
+    __slots__ = ()
     __setattr__ = dict.__setitem__
     __delattr__ = dict.__delitem__
-    __getattribute__ = dict.get
 
     datetime_type = "datetime"
 
+    def __getattr__(self, item):
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        return self.get(item)
+
     def __init__(self, **kwargs):
-        if "last_price" in kwargs:
+        super().__init__(**kwargs)
+        if kwargs.get("last_price") is not None:
             self['type'] = "tick"
         else:
             self['type'] = "bar"
-        super().__init__(**kwargs)
         # 需要在此处自动转换datetime数据类型
         self.datetime = Bumblebee.covert_datetime(self.datetime)
 
@@ -94,11 +96,20 @@ class Bumblebee(dict):
                     return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S")
                 except Exception:
                     return datetime.strptime(datetime_data, "%Y-%m-%d %H:%M:%S.%f")
-        if isinstance(datetime_data, int):
+        if isinstance(datetime_data, (int, float)) and not isinstance(datetime_data, bool):
             """
-            判断s/us/ns的转换
+            判断s/ms/us/ns的转换
             """
-            return datetime.fromtimestamp(datetime_data)
+            ts = datetime_data
+            abs_ts = abs(ts)
+            if abs_ts >= 1e17:
+                ts = ts / 1e9
+            elif abs_ts >= 1e14:
+                ts = ts / 1e6
+            elif abs_ts >= 1e11:
+                ts = ts / 1e3
+            return datetime.fromtimestamp(ts)
+        raise ValueError(f"不支持的时间格式: {datetime_data!r}")
 
 
 class VessData:
@@ -112,19 +123,29 @@ class VessData:
         self.data_type = None
         self.slice = 0
         try:
+            def _normalize_row(value):
+                if isinstance(value, Bumblebee):
+                    return value
+                if isinstance(value, dict):
+                    return Bumblebee(**value)
+                api_types = data_api_types()
+                if api_types and isinstance(value, api_types):
+                    return value
+                return Bumblebee(**value)
+
             for source in data:
-                stream = map(lambda value: Bumblebee(**value), source)
+                stream = map(_normalize_row, source)
                 first = next(stream, None)
                 if first is None:
                     continue
-                symbol = first["local_symbol"]
+                symbol = first["local_symbol"] if isinstance(first, dict) else first.local_symbol
                 if symbol in self.inner_data:
                     raise ValueError("duplicate data source for " + symbol)
                 self.inner_data[symbol] = stream
                 self.the_buffer[symbol] = first
                 if self.data_type is None:
-                    self.data_type = first.type
-        except (TypeError, KeyError, ValueError) as exc:
+                    self.data_type = first.type if hasattr(first, "type") else None
+        except (TypeError, KeyError, ValueError, AttributeError) as exc:
             raise ValueError("数据格式不合法: " + str(exc)) from exc
         if not self.the_buffer:
             raise ValueError("回测数据不能为空")

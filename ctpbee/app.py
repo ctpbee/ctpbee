@@ -210,6 +210,12 @@ class CtpBee(object):
                 f"更新action_class出现错误, 你传入的action_class类型为{type(action_class)}"
             )
         self.action = action_class(self)
+        for x in dir(self.action):
+            if x.startswith("__"):
+                continue
+            func = getattr(self.action, x)
+            if ismethod(func):
+                setattr(self, func.__name__, func)
 
     def make_config(self):
         """

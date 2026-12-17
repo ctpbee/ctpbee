@@ -17,19 +17,22 @@ class LooperYou(LocalLooper):
 
     def query_account(self):
         """ 查询账户信息API"""
-        self.on_event(EVENT_ACCOUNT, self.account.to_object())
+        self.on_event(EVENT_ACCOUNT, self.account.to_object)
         return 1
 
     @property
     def td_status(self):
         return True
 
-    def query_positions(self):
+    def query_position(self):
         """
         当查询持仓的时候立即向队列报送持仓单子
         """
-        [self.on_event(EVENT_POSITION, x) for x in self.account.position_manager.get_all_positions()]
+        for pos in self.account.position_manager.get_all_positions(obj=True):
+            self.on_event(EVENT_POSITION, pos)
         return 1
+
+    query_positions = query_position
 
     def connect(self, info: dict):
         print("模拟器已经载入， 正在初始化历史资金数据")

@@ -47,6 +47,9 @@ def sma(data, window):
     Returns:
         SMA数组
     """
+    data = np.asarray(data, dtype=float)
+    if len(data) < window:
+        return np.full(len(data), np.nan, dtype=float)
     weights = np.repeat(1.0, window) / window
     sma = np.convolve(data, weights, "valid")
     return np.concatenate(([np.nan] * (window - 1), sma))
@@ -62,6 +65,9 @@ def ma(data, n):
     Returns:
         MA数组
     """
+    data = np.asarray(data, dtype=float)
+    if len(data) < n:
+        return np.full(len(data), np.nan, dtype=float)
     mv = np.convolve(data, np.ones(n) / n, mode="valid")
     return np.concatenate(([np.nan for k in range(n - 1)], mv))
 
@@ -76,6 +82,9 @@ def wma(values, window):
     Returns:
         WMA数组
     """
+    values = np.asarray(values, dtype=float)
+    if len(values) < window:
+        return np.full(len(values), np.nan, dtype=float)
     weights = np.arange(window, 0, -1.0)
     weights /= window * (window + 1) / 2
     weighted_moving_averages = np.full(window - 1, np.nan)
@@ -137,7 +146,7 @@ def ewma_vectorized(data, alpha, offset=None, dtype=None, order="C", out=None):
         dtype = np.dtype(dtype)
 
     if data.ndim > 1:
-        data = data.reshape(-1, order)
+        data = data.reshape(-1, order=order)
 
     if out is None:
         out = np.empty_like(data, dtype=dtype)
@@ -362,10 +371,12 @@ def std_dev(data, period):
     Returns:
         标准差数组
     """
-    mean_squared = ma(pow(np.array(data), 2), period)
-    mead_data = ma(data, period)
-    squared_mean = pow(mead_data, 2)
-    return pow(np.array(mean_squared) - np.array(squared_mean), 0.5)
+    arr = np.asarray(data, dtype=float)
+    mean_squared = ma(np.power(arr, 2), period)
+    mead_data = ma(arr, period)
+    squared_mean = np.power(mead_data, 2)
+    variance = mean_squared - squared_mean
+    return np.sqrt(np.where(np.isnan(variance), np.nan, np.maximum(0.0, variance)))
 
 
 def rsi(data, period=14):
@@ -378,22 +389,30 @@ def rsi(data, period=14):
     Returns:
         RSI数组
     """
+    data = np.asarray(data, dtype=float)
+    n = len(data)
+    if n <= period:
+        return np.full(n, np.nan, dtype=float)
     diff = np.diff(data)
-    up = np.where(diff > 0, diff, 0)
-    down = np.where(diff < 0, abs(diff), 0)
+    up = np.where(diff > 0, diff, 0.0)
+    down = np.where(diff < 0, np.abs(diff), 0.0)
 
     # 使用EWMA计算平均涨跌
     avg_up = ewma(up, period)[period - 1 :]
     avg_down = ewma(down, period)[period - 1 :]
 
-    # 处理除零情况
-    avg_down[avg_down == 0] = 0.0001
-
-    rs = avg_up / avg_down
-    rsi = 100.0 - (100.0 / (1.0 + rs))
+    # 安全处理除零: 无下跌且有上涨 -> 100.0; 涨跌均为 0(横盘) -> 50.0
+    rsi_vals = np.empty_like(avg_up, dtype=float)
+    both_zero = (avg_up == 0) & (avg_down == 0)
+    down_zero = (avg_down == 0) & ~both_zero
+    normal = avg_down != 0
+    rsi_vals[both_zero] = 50.0
+    rsi_vals[down_zero] = 100.0
+    rs = avg_up[normal] / avg_down[normal]
+    rsi_vals[normal] = 100.0 - (100.0 / (1.0 + rs))
 
     # 填充前period个NaN值
-    return np.concatenate(([np.nan] * (period), rsi))
+    return np.concatenate(([np.nan] * period, rsi_vals))
 
 
 def macd(data, period_me1=12, period_me2=26, period_signal=9):
@@ -477,7 +496,7 @@ def stochastic(close, high, low, k_period=14, d_period=3):
     """
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
-    K = np.zeros(len(close), dtype=float)
+    K = np.full(len(close), np.nan, dtype=float)
     for i in range(k_period - 1, len(close)):
         low_k = np.min(low[i - k_period + 1 : i + 1])
         high_k = np.max(high[i - k_period + 1 : i + 1])
@@ -531,8 +550,13 @@ def atr(high, low, close, period=14):
     """
     assert len(high) == len(low) == len(close), "输入数组长度必须相同"
 
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    close = np.asarray(close, dtype=float)
     n = len(close)
-    tr = np.zeros(n)
+    if n == 0:
+        return np.array([], dtype=float)
+    tr = np.zeros(n, dtype=float)
 
     # 计算真实波动幅度
     tr[0] = high[0] - low[0]
@@ -559,7 +583,13 @@ def obv(close, volume):
     """
     assert len(close) == len(volume), "输入数组长度必须相同"
 
-    obv = np.zeros_like(close)
+    close = np.asarray(close, dtype=float)
+    volume = np.asarray(volume, dtype=float)
+    n = len(close)
+    if n == 0:
+        return np.array([], dtype=float)
+
+    obv = np.zeros(n, dtype=float)
     obv[0] = volume[0]
 
     for i in range(1, len(close)):
@@ -632,10 +662,16 @@ def adx(high, low, close, period=14):
     """
     assert len(high) == len(low) == len(close), "输入数组长度必须相同"
 
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    close = np.asarray(close, dtype=float)
     n = len(close)
+    if n == 0:
+        empty = np.array([], dtype=float)
+        return empty, empty.copy(), empty.copy()
 
     # 计算真实波动幅度
-    tr = np.zeros(n)
+    tr = np.zeros(n, dtype=float)
     tr[0] = high[0] - low[0]
     for i in range(1, n):
         tr1 = high[i] - low[i]
@@ -644,8 +680,8 @@ def adx(high, low, close, period=14):
         tr[i] = max(tr1, tr2, tr3)
 
     # 计算上升和下降趋向
-    plus_dm = np.zeros(n)
-    minus_dm = np.zeros(n)
+    plus_dm = np.zeros(n, dtype=float)
+    minus_dm = np.zeros(n, dtype=float)
 
     for i in range(1, n):
         up_move = high[i] - high[i - 1]
@@ -662,19 +698,22 @@ def adx(high, low, close, period=14):
             minus_dm[i] = 0
 
     # 计算ATR
-    atr = ewma(tr, period)
+    atr_val = ewma(tr, period)
 
-    # 计算+DI和-DI
-    plus_di = 100 * ewma(plus_dm, period) / atr
-    minus_di = 100 * ewma(minus_dm, period) / atr
+    # 计算+DI和-DI(避免 atr==0 产生 NaN/inf 传播到后续全部 ewma)
+    safe_atr = np.where(atr_val == 0, 1.0, atr_val)
+    plus_di = np.where(atr_val == 0, 0.0, 100.0 * ewma(plus_dm, period) / safe_atr)
+    minus_di = np.where(atr_val == 0, 0.0, 100.0 * ewma(minus_dm, period) / safe_atr)
 
-    # 计算DX
-    dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di)
+    # 计算DX(首项 plus_dm[0]=minus_dm[0]=0 -> plus_di[0]+minus_di[0]=0, 不能产生 NaN)
+    di_sum = plus_di + minus_di
+    safe_sum = np.where(di_sum == 0, 1.0, di_sum)
+    dx = np.where(di_sum == 0, 0.0, 100.0 * np.abs(plus_di - minus_di) / safe_sum)
 
     # 计算ADX
-    adx = ewma(dx, period)
+    adx_val = ewma(dx, period)
 
-    return adx, plus_di, minus_di
+    return adx_val, plus_di, minus_di
 
 
 def cci(close, high, low, period=20):
@@ -691,6 +730,9 @@ def cci(close, high, low, period=20):
     """
     assert len(close) == len(high) == len(low), "输入数组长度必须相同"
 
+    close = np.asarray(close, dtype=float)
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
     n = len(close)
     cci = np.full(n, np.nan, dtype=float)
 
@@ -790,8 +832,12 @@ def mass_index(high, low, period1=9, period2=25):
     """
     assert len(high) == len(low), "输入数组长度必须相同"
 
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
     n = len(high)
     mass = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return mass
 
     # 计算EMA1
     ema1 = ewma(high - low, period1)
@@ -800,7 +846,8 @@ def mass_index(high, low, period1=9, period2=25):
     ema2 = ewma(ema1, period1)
 
     # 计算EMA比率
-    ema_ratio = ema1 / ema2
+    safe_ema2 = np.where(ema2 == 0, 1.0, ema2)
+    ema_ratio = np.where(ema2 == 0, 0.0, ema1 / safe_ema2)
 
     # 计算Mass Index
     for i in range(period2 - 1, n):
@@ -825,18 +872,24 @@ def chaikin_oscillator(high, low, close, volume, period1=3, period2=10):
     """
     assert len(high) == len(low) == len(close) == len(volume), "输入数组长度必须相同"
 
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    close = np.asarray(close, dtype=float)
+    volume = np.asarray(volume, dtype=float)
     n = len(close)
+    if n == 0:
+        return np.array([], dtype=float)
 
     # 计算资金流量乘数
-    mf_multiplier = ((close - low) - (high - close)) / (high - low)
-    mf_multiplier[np.isnan(mf_multiplier)] = 0
-    mf_multiplier[np.isinf(mf_multiplier)] = 0
+    hl = high - low
+    safe_hl = np.where(hl == 0, 1.0, hl)
+    mf_multiplier = np.where(hl == 0, 0.0, ((close - low) - (high - close)) / safe_hl)
 
     # 计算资金流量
     mf_volume = mf_multiplier * volume
 
     # 计算累积资金流量
-    adl = np.zeros(n)
+    adl = np.zeros(n, dtype=float)
     adl[0] = mf_volume[0]
     for i in range(1, n):
         adl[i] = adl[i - 1] + mf_volume[i]
@@ -863,9 +916,14 @@ def vortex_indicator(high, low, close, period=14):
     """
     assert len(high) == len(low) == len(close), "输入数组长度必须相同"
 
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    close = np.asarray(close, dtype=float)
     n = len(close)
     plus_vi = np.full(n, np.nan, dtype=float)
     minus_vi = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return plus_vi, minus_vi
 
     # 计算真实波动幅度
     tr = np.zeros(n)

@@ -363,7 +363,8 @@ class IndicatorFixesTests(unittest.TestCase):
         k, d, j = indicator.kdj(c, h, l, n=5)
         self.assertTrue(np.all((k >= 0.0) & (k <= 100.0)))
         sk, sd = indicator.stochastic(c, h, l, k_period=5, d_period=3)
-        self.assertTrue(np.all((sk >= 0.0) & (sk <= 100.0)))
+        valid_sk = sk[~np.isnan(sk)]
+        self.assertTrue(len(valid_sk) > 0 and np.all((valid_sk >= 0.0) & (valid_sk <= 100.0)))
         wr = indicator.williams_r(c, h, l, period=5)
         valid_wr = wr[~np.isnan(wr)]
         self.assertTrue(np.all((valid_wr >= -100.0) & (valid_wr <= 0.0)))

@@ -178,9 +178,9 @@ class LocalLooper:
                       order_id=order_data.order_id, symbol=order_data.symbol, exchange=order_data.exchange)
         return p
 
-    def send_order(self, order_req: OrderRequest):
+    def send_order(self, order_req: OrderRequest, **kwargs):
         """ 发单的操作 """
-        if order_req.volume == 0:
+        if order_req.volume <= 0:
             return 0
         return self.intercept_gateway(order_req)
 
@@ -189,8 +189,8 @@ class LocalLooper:
         self.intercept_gateway(cancel_req)
 
     def cancel_order(self, cancel_req: CancelRequest, **kwargs):
-        if cancel_req.order_id in self.pending.keys():
-            order = self.pending[cancel_req.order_id]
+        order = self.pending.pop(cancel_req.order_id, None)
+        if order is not None:
             # OrderData 受 @frozen 保护: 直接 order.status = 会被
             # __set_attr__ 拒绝('cancel_order' 不以下划线开头),
             # 旧实现在这里抛 AttributeError, 回测撤单不可用
@@ -199,7 +199,6 @@ class LocalLooper:
             self.account.pop_order(order)
             self.account.position_manager.update_order(order)
             self.on_event(EVENT_ORDER, order)
-            self.pending.pop(cancel_req.order_id)
 
     def cancel_all(self):
         """ 撤掉所有报单。
@@ -207,12 +206,13 @@ class LocalLooper:
         旧实现 `for x in self.pending` 迭代的是 key(字符串单号),
         `x.status = ...` 对 str 赋属性直接 AttributeError; 且未归还
         冻结保证金/手续费。现与 cancel_order 逐单对称处理。 """
-        for order in list(self.pending.values()):
+        orders = list(self.pending.values())
+        self.pending.clear()
+        for order in orders:
             order.__set_hole__("status", Status.CANCELLED)
             self.account.pop_order(order)
             self.account.position_manager.update_order(order)
             self.on_event(EVENT_ORDER, order)
-        self.pending.clear()
         return 1
 
     def intercept_gateway(self, data):
@@ -223,9 +223,9 @@ class LocalLooper:
             result, reason = self.account.is_traded(order=order_data)
             if result:
                 order_data.__set_hole__("status", Status.NOTTRADED)
+                self.account.update_account_from_order(order_data)
                 self.pending[order_data.order_id] = deepcopy(order_data)
                 self.on_event(EVENT_ORDER, order_data)
-                self.account.update_account_from_order(order_data)
                 return 1
             else:
                 self.on_event(EVENT_ERROR, f"账户报单可用不足, 报单基础信息: "
@@ -302,21 +302,14 @@ class LocalLooper:
             elif self.params.get("deal_pattern") == "simnow":
                 can_trade = False
                 # 此处Tick级别回测以对价做撮合
-                if active_order.direction == Direction.LONG and self.price_mapping[
-                    code] < active_order.price:
-                    can_trade = True
-                    if self.data_entity.type == "tick":
-                        price = self.data_entity.ask_price_1
-                    else:
-                        price = self.data_entity.close_price
-
-                if active_order.direction == Direction.SHORT and self.price_mapping[
-                    code] > active_order.price:
-                    can_trade = True
-                    if self.data_entity.type == "tick":
-                        price = self.data_entity.bid_price_1
-                    else:
-                        price = self.data_entity.close_price
+                if active_order.direction == Direction.LONG:
+                    price = self.data_entity.ask_price_1 if self.data_entity.type == "tick" else self.data_entity.close_price
+                    if price is not None and 0 < price <= active_order.price:
+                        can_trade = True
+                elif active_order.direction == Direction.SHORT:
+                    price = self.data_entity.bid_price_1 if self.data_entity.type == "tick" else self.data_entity.close_price
+                    if price is not None and price >= active_order.price and price > 0:
+                        can_trade = True
                 if can_trade:
                     trade = self._generate_trade_data_from_order(order_data=active_order)
                     trade.__set_hole__("price", price)
@@ -334,8 +327,8 @@ class LocalLooper:
                 # 进行成交判断
                 long_c = self.data_entity.low_price if self.data_type == "bar" else self.data_entity.ask_price_1
                 short_c = self.data_entity.high_price if self.data_type == "bar" else self.data_entity.bid_price_1
-                long_cross = active_order.direction == Direction.LONG and 0 < long_c <= active_order.price
-                short_cross = active_order.direction == Direction.SHORT and active_order.price <= short_c and short_c > 0
+                long_cross = active_order.direction == Direction.LONG and long_c is not None and 0 < long_c <= active_order.price
+                short_cross = active_order.direction == Direction.SHORT and short_c is not None and active_order.price <= short_c and short_c > 0
                 if long_cross:
                     """ 判断账户资金是否足以支撑成交 """
                     # 同时这里需要处理是否要进行
@@ -365,12 +358,18 @@ class LocalLooper:
                 continue
             else:
                 raise TypeError("未支持的成交机制")
+        filled = []
         for key in ARC:
-            active_order = self.pending[key]
+            active_order = self.pending.pop(key, None)
+            if active_order is None:
+                continue
+            active_order.__set_hole__("traded", active_order.volume)
             active_order.__set_hole__("status", Status.ALLTRADED)
+            self.account.position_manager.update_order(active_order)
+            filled.append((key, active_order))
+        for key, active_order in filled:
             self.on_event(EVENT_ORDER, data=active_order)
             self.on_event(EVENT_TRADE, data=self.traded_order_mapping[key])
-            self.pending.pop(key)
 
     def _init_params(self, params):
         """ 回测参数设置 """
@@ -411,24 +410,26 @@ class LocalLooper:
 
         self.data_type = entity.type
         # 回测的时候自动更新策略的日期
-        try:
-            seconds = (entity.datetime - self.datetime).seconds
+        prev_dt = getattr(self, "datetime", None)
+        if prev_dt is not None:
+            seconds = (entity.datetime - prev_dt).total_seconds()
             if seconds >= 60 * 60 * 4 and ((entity.datetime.hour >= 20) or (
                     (
-                            14 <= self.datetime.hour <= 15)
-                    and entity.datetime.date() != self.datetime.date())
+                            14 <= prev_dt.hour <= 15)
+                    and entity.datetime.date() != prev_dt.date())
                                            and entity.datetime.hour >= 8):  # 换天
                 self.account.settle(entity.datetime.date())
                 # 针对于账户的实现 我们需要将昨仓转换为今仓
-                self.app.recorder.position_manager.covert_to_yesterday_holding()
+                # async 模式下通过可靠事件队列延后执行, 确保 settle() 强平产生的
+                # EVENT_TRADE 先应用到 recorder.position_manager 再结转昨仓。
+                if getattr(self.app, "engine_method", None) == "async":
+                    self.app._async_engine.enqueue(Event(type="_looper_settle", data=dict(self.price_mapping)))
+                else:
+                    self.app.recorder.position_manager.covert_to_yesterday_holding(**self.price_mapping)
                 for local_symbol, price in self.price_mapping.items():
                     self.pre_close_price[local_symbol] = price
                 #  结算完触发初始化函数
                 self.on_event(EVENT_INIT_FINISHED, True)
-        except KeyError:
-            pass
-        except AttributeError:
-            pass
         # Settlement above needs the previous timestamp. Matching and strategy
         # callbacks below need this row's timestamp, including on the first row.
         self.datetime = entity.datetime

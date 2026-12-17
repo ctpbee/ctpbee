@@ -29,6 +29,12 @@ DIRECTION_CTP2VT = {v: k for k, v in DIRECTION_VT2CTP.items()}
 DIRECTION_CTP2VT[THOST_FTDC_PD_Long] = Direction.LONG
 DIRECTION_CTP2VT[THOST_FTDC_PD_Short] = Direction.SHORT
 
+POSIDIRECTION_CTP2VT = {
+    "1": Direction.NET,
+    THOST_FTDC_PD_Long: Direction.LONG,
+    THOST_FTDC_PD_Short: Direction.SHORT,
+}
+
 ORDERTYPE_VT2CTP = {
     OrderType.LIMIT: THOST_FTDC_OPT_LimitPrice,
     OrderType.MARKET: THOST_FTDC_OPT_AnyPrice,
@@ -42,6 +48,11 @@ OFFSET_VT2CTP = {
     Offset.CLOSEYESTERDAY: THOST_FTDC_OFEN_CloseYesterday,
 }
 OFFSET_CTP2VT = {v: k for k, v in OFFSET_VT2CTP.items()}
+OFFSET_CTP2VT.update({
+    "2": Offset.CLOSE,  # ForceClose
+    "5": Offset.CLOSE,  # ForceOff
+    "6": Offset.CLOSE,  # LocalForceClose
+})
 
 EXCHANGE_CTP2VT = {
     "CFFEX": Exchange.CFFEX,
@@ -49,7 +60,8 @@ EXCHANGE_CTP2VT = {
     "CZCE": Exchange.CZCE,
     "DCE": Exchange.DCE,
     "INE": Exchange.INE,
-    "GFEX": Exchange.GFEX
+    "GFEX": Exchange.GFEX,
+    "TTS": Exchange.TTS,
 }
 
 PRODUCT_CTP2VT = {

@@ -21,6 +21,12 @@ DIRECTION_MINI2VT = {v: k for k, v in DIRECTION_VT2MINI.items()}
 DIRECTION_MINI2VT[THOST_FTDC_PD_Long] = Direction.LONG
 DIRECTION_MINI2VT[THOST_FTDC_PD_Short] = Direction.SHORT
 
+POSIDIRECTION_MINI2VT = {
+    "1": Direction.NET,
+    THOST_FTDC_PD_Long: Direction.LONG,
+    THOST_FTDC_PD_Short: Direction.SHORT,
+}
+
 ORDERTYPE_VT2MINI = {
     OrderType.LIMIT: THOST_FTDC_OPT_LimitPrice,
     OrderType.MARKET: THOST_FTDC_OPT_AnyPrice
@@ -34,6 +40,11 @@ OFFSET_VT2MINI = {
     Offset.CLOSEYESTERDAY: THOST_FTDC_OFEN_CloseYesterday,
 }
 OFFSET_MINI2VT = {v: k for k, v in OFFSET_VT2MINI.items()}
+OFFSET_MINI2VT.update({
+    "2": Offset.CLOSE,  # ForceClose
+    "5": Offset.CLOSE,  # ForceOff
+    "6": Offset.CLOSE,  # LocalForceClose
+})
 
 EXCHANGE_MINI2VT = {
     "CFFEX": Exchange.CFFEX,
@@ -42,6 +53,7 @@ EXCHANGE_MINI2VT = {
     "DCE": Exchange.DCE,
     "INE": Exchange.INE,
     "GFEX": Exchange.GFEX,
+    "TTS": Exchange.TTS,
 }
 
 PRODUCT_MINI2VT = {

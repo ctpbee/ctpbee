@@ -7,4 +7,5 @@ todo: 通过编写函数对应的参数以及需要执行的函数 来计算出�
 
 
 class VectorBackTest:
-    raise NotImplemented
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError

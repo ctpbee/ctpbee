@@ -23,7 +23,6 @@
         <tbody id="code">
         </tbody>
     </table>
-    </div>
 {% endblock %}
 
 
@@ -31,7 +30,7 @@
     <script>
 
         function generate_td(label, value) {
-            return "<td data-label=" + label + '">' + value + "</td>";
+            return '<td data-label="' + label + '">' + value + "</td>";
         }
 
         var trade_data = {{ trade_data | tojson }};
@@ -49,7 +48,7 @@
             html += generate_td("成交方向", temp.direction);
             html += generate_td("成交行为", temp.offset);
             html += generate_td("持仓情况", position[temp.time]);
-            html + "</tr>"
+            html += "</tr>";
         }
         $("#code").append(html)
     </script>

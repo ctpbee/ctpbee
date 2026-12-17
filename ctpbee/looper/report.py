@@ -4,6 +4,7 @@
 """
 import os
 import webbrowser
+from datetime import datetime
 
 from jinja2 import Environment, PackageLoader, select_autoescape
 
@@ -25,6 +26,8 @@ def render_result(result, kline=None, trades=None, datetimed=None, trade_data=No
     渲染结果并写入到本地html文件， 并返回html文件地址
     """
     """默认回测文件存放文件夹地址"""
+    if datetimed is None:
+        datetimed = datetime.now()
     path = os.path.join(get_ctpbee_path(), "looper")
     time = str(datetimed).replace(" ", "_").replace(".", "_").replace(":", "_")
     filename = "{}_{}".format("_".join(strategy), time)
@@ -44,13 +47,20 @@ def render_result(result, kline=None, trades=None, datetimed=None, trade_data=No
     trade_path = kwargs.get("trade_file_path", None)
 
     if not file_path:
-        if not os.path.isdir(path):
-            os.mkdir(path)
-
+        os.makedirs(path, exist_ok=True)
         file_path = join_path(path, filename + ".html")
+    else:
+        parent = os.path.dirname(os.path.abspath(file_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
 
     if not trade_path:
+        os.makedirs(path, exist_ok=True)
         trade_path = join_path(path, filename + "-trade.html")
+    else:
+        parent = os.path.dirname(os.path.abspath(trade_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
     with open(file_path, "w", encoding="utf8") as f:
         f.write(code_string)
     with open(trade_path, "w", encoding="utf8") as f:

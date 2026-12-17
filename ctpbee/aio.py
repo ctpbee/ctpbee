@@ -298,11 +298,11 @@ class AsyncFeed:
         Awaiting close waits for the final stop marker. Cancelling the caller
         does not cancel cleanup. Cross-loop close is forwarded to the owner.
         """
-        if not self._started:
-            with self._state_lock:
+        with self._state_lock:
+            if not self._started:
                 self._closed = True
-            return
-        loop = self._loop
+                return
+            loop = self._loop
         if loop.is_closed():
             self._abort_closed_loop()
             return

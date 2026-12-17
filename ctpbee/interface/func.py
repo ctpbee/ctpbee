@@ -46,7 +46,7 @@ class LoginRequired:
         return self.connect_required and self.login_required and self.position_required and self.account_required and self.contract_required
 
     def connect(self):
-        raise NotImplemented
+        raise NotImplementedError
 
 
 def close_native_api(api):

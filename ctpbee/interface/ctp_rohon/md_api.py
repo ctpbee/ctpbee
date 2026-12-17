@@ -63,11 +63,11 @@ class RHMdApi(RohonMdApi):
         """
         Callback when user is logged in.
         """
-        if not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             self.login_status = True
             self.on_event(type=EVENT_LOG, data="行情服务器登录成功")
 
-            for symbol in self.subscribed:
+            for symbol in list(self.subscribed):
                 self.subscribeMarketData(symbol)
         else:
             error["detail"] = "行情登录失败"
@@ -77,15 +77,17 @@ class RHMdApi(RohonMdApi):
         """
         Callback when error occured.
         """
-        error['detail'] = "行情接口报错"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error) if error else {}
+        err['detail'] = "行情接口报错"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRspSubMarketData(self, data: dict, error: dict, reqid: int, last: bool):
         """"""
-        if not error or not error["ErrorID"]:
+        if not error or not error.get("ErrorID"):
             return
-        error['detail'] = "行情订阅失败"
-        self.on_event(type=EVENT_ERROR, data=error)
+        err = dict(error)
+        err['detail'] = "行情订阅失败"
+        self.on_event(type=EVENT_ERROR, data=err)
 
     def onRtnDepthMarketData(self, data: dict):
         """
@@ -157,15 +159,15 @@ class RHMdApi(RohonMdApi):
         self.password = info['password']
         self.brokerid = info['brokerid']
 
-        # If not connected, then start connection first.
-        if not self.connect_status:
+        # If not created, then create and start connection first.
+        if not self._api_created:
             path = get_folder_path(self.gateway_name.lower() + f"/{self.userid}")
             self.createFtdcMdApi(os.path.join(str(path), "Md"))
             self._api_created = True
             self.registerFront(info['md_address'])
             self.init()
         # If already connected, then login immediately.
-        elif not self.login_status:
+        elif self.connect_status and not self.login_status:
             self.login()
 
     def login(self):

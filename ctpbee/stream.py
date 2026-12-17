@@ -141,6 +141,7 @@ class Dispatcher(CtpbeeApi):
         订单号回退到既有的默认索引 0, 与未知订单行为一致)。
     """
 
+    _bypass_instrument_filter = True
     # 行情发布队列上限(满时丢最旧——最新行情优先)
     _TICK_QUEUE_MAX = 100_000
     # 订单号→索引映射上限(LRU)
@@ -172,6 +173,7 @@ class Dispatcher(CtpbeeApi):
                                decode_responses=True, encoding="utf8",
                                socket_connect_timeout=timeout, socket_timeout=timeout, **options)
         self.order_key_map = OrderedDict()
+        self._order_map_lock = Lock()
         self._tick_queue = queue.Queue(maxsize=self._TICK_QUEUE_MAX)
         self._tick_dropped = 0
         self._tick_skipped = 0
@@ -271,10 +273,11 @@ class Dispatcher(CtpbeeApi):
             """
             第一次查询合约的时候需要直接读取全部订单
             """
-            for i in self.app.recorder.positions.values():
+            contracts = self.app.recorder.get_all_contracts()
+            for i in list(self.app.recorder.positions.values()):
                 dr = DDDR(obj=i, index=uddr.obj.index)
                 self._publish(self.order_down_kernel, dr.encode())
-            for i in self.app.recorder.get_all_contracts():
+            for i in contracts:
                 dr = DDDR(obj=i, index=uddr.obj.index, parse=False)
                 self._publish(self.order_down_kernel, dr.encode())
             for i in self.app.recorder.get_all_orders():
@@ -285,11 +288,11 @@ class Dispatcher(CtpbeeApi):
                 self._publish(self.order_down_kernel, dr.encode())
             # Send init complete signal (use plain json.dumps — ctpbee dumps returns None for plain dicts)
             init_msg = json.dumps(
-                {"data": json.dumps({"type": "init_complete", "count": len(self.app.recorder.get_all_contracts())}), "index": uddr.obj.index},
+                {"data": json.dumps({"type": "init_complete", "count": len(contracts)}), "index": uddr.obj.index},
                 ensure_ascii=False,
             )
             self._publish(self.order_down_kernel, init_msg)
-            self.info(f"init complete, contracts: {len(self.app.recorder.get_all_contracts())}")
+            self.info(f"init complete, contracts: {len(contracts)}")
         else:
             return
 
@@ -381,16 +384,24 @@ class Dispatcher(CtpbeeApi):
         # preserving dots that may occur inside the order ID itself.
         if local and "." in order_id:
             order_id = order_id.split(".", 1)[1]
-        self.order_key_map[order_id] = index
-        self.order_key_map.move_to_end(order_id)
-        while len(self.order_key_map) > self._ORDER_MAP_MAX:
-            self.order_key_map.popitem(last=False)
+        lock = getattr(self, "_order_map_lock", None)
+        if lock is not None:
+            with lock:
+                self.order_key_map[order_id] = index
+                self.order_key_map.move_to_end(order_id)
+                while len(self.order_key_map) > self._ORDER_MAP_MAX:
+                    self.order_key_map.popitem(last=False)
+        else:
+            self.order_key_map[order_id] = index
+            self.order_key_map.move_to_end(order_id)
+            while len(self.order_key_map) > self._ORDER_MAP_MAX:
+                self.order_key_map.popitem(last=False)
 
     def close(self):
         """尽力停止后台线程(线程均为 daemon, 不调用也不影响进程退出)。"""
-        if self._closed:
-            return
         with self._tick_lock:
+            if self._closed:
+                return
             self._closed = True
         self._set_tick_subscribers(0)
         stop_event = getattr(self, "_stop_event", None)
@@ -415,7 +426,14 @@ class Dispatcher(CtpbeeApi):
                 worker.join(timeout=2)
 
     def on_order(self, order: OrderData) -> None:
-        index = self.order_key_map.get(str(order.order_id), 0)
+        if self._closed:
+            return
+        lock = getattr(self, "_order_map_lock", None)
+        if lock is not None:
+            with lock:
+                index = self.order_key_map.get(str(order.order_id), 0)
+        else:
+            index = self.order_key_map.get(str(order.order_id), 0)
         order_message = DDDR(obj=order, index=index)
         self._publish(self.order_down_kernel, order_message.encode())
 
@@ -442,6 +460,8 @@ class Dispatcher(CtpbeeApi):
             self._tick_queue.put_nowait(tick)
 
     def on_contract(self, contract: ContractData) -> None:
+        if self._closed:
+            return
         if not self.init:
             for i in self.app.config.get("SUBSCRIBE_CONTRACT", []):
                 self.action.subscribe(i)
@@ -449,13 +469,19 @@ class Dispatcher(CtpbeeApi):
             self.init = True
 
     def on_trade(self, trade: TradeData) -> None:
+        if self._closed:
+            return
         dr = DDDR(obj=trade, index=None)
         self._publish(self.order_down_kernel, dr.encode())
 
     def on_position(self, position: PositionData) -> None:
+        if self._closed:
+            return
         dr = DDDR(obj=position, index=None)
         self._publish(self.order_down_kernel, dr.encode())
 
     def on_account(self, account: AccountData) -> None:
+        if self._closed:
+            return
         dr = DDDR(obj=account, index=None)
         self._publish(self.order_down_kernel, dr.encode())

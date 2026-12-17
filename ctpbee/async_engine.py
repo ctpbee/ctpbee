@@ -161,6 +161,9 @@ class AsyncRecorder(Recorder):
             self.account = data
         elif kind == "contract":
             self.contracts[data.local_symbol] = data
+        elif kind == "_looper_settle":
+            self.position_manager.covert_to_yesterday_holding(**data)
+            return
         elif kind == EVENT_INIT_FINISHED:
             if data:
                 self.app.init_finished = True
@@ -170,7 +173,7 @@ class AsyncRecorder(Recorder):
             self.get_func(kind)(event)
             return
 
-        if kind in ("tick", "bar", "order", "trade"):
+        if kind in ("tick", "bar", "order", "trade", "position", "account"):
             for tool in list(self.app.tools.values()):
                 callback = getattr(tool, "on_" + kind, None)
                 if callback is not None:
@@ -179,7 +182,8 @@ class AsyncRecorder(Recorder):
         for name, extension in list(self.app._extensions.items()):
             if self.app._extensions.get(name) is not extension:
                 continue
-            if (independent and kind in ("tick", "bar", "order", "trade", "position")
+            if (independent and not getattr(extension, "_bypass_instrument_filter", False)
+                    and kind in ("tick", "bar", "order", "trade", "position")
                     and data.local_symbol not in extension.instrument_set):
                 continue
             await self._safe_invoke(name, extension, event)
@@ -353,9 +357,15 @@ class AsyncEngine:
         self._check_loop()
         if asyncio.current_task() is self._consumer:
             raise RuntimeError("cannot flush from a strategy callback")
+        if self._inbox is None or self._consumer is None:
+            self._raise_failure()
+            return
         while self._busy or not self._inbox.empty():
             self._idle.clear()
             if self._consumer.done():
+                if self._consumer.cancelled():
+                    self._raise_failure()
+                    raise RuntimeError("async consumer cancelled before flush completed")
                 await self._consumer
                 break
             await self._idle.wait()
@@ -421,20 +431,27 @@ class AsyncEngine:
             self._close_task = self._spawn(self._close_impl())
 
     def request_stop(self):
-        self.loop.call_soon_threadsafe(self._ensure_close)
+        try:
+            self.loop.call_soon_threadsafe(self._ensure_close)
+        except RuntimeError:
+            pass
 
     async def _close_interfaces(self):
         if self.app.config.get("PATTERN") == "looper":
             return  # Keep the backtest account accessible to get_result().
-        interfaces = [self.app.market, self.app.trader]
-        for interface in interfaces:
+        for attr in ("market", "trader"):
+            interface = getattr(self.app, attr)
             if interface is not None:
+                setattr(self.app, attr, None)
+                closing = self.loop.run_in_executor(None, self._context().run, interface.close)
                 try:
-                    await self.loop.run_in_executor(None, self._context().run, interface.close)
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    await asyncio.gather(closing, return_exceptions=True)
+                    raise
                 except Exception as exc:
                     if self.failure is None:
                         self.failure = exc
-        self.app.market = self.app.trader = None
         self.app._init_interface = False
 
     async def _close_impl(self):
@@ -453,17 +470,19 @@ class AsyncEngine:
                         await asyncio.wait_for(asyncio.shield(self._consumer),
                                                self.app.config.get("ASYNC_SHUTDOWN_TIMEOUT", 10))
                     except asyncio.TimeoutError:
-                        self._consumer.cancel()
-                        await asyncio.gather(self._consumer, return_exceptions=True)
                         if self.failure is None:
                             self.failure = RuntimeError("async shutdown timed out; pending events were not drained")
+                        self._consumer.cancel()
+                        await asyncio.gather(self._consumer, return_exceptions=True)
                     except (Exception, asyncio.CancelledError) as exc:
                         if self.failure is None:
                             self.failure = exc
                 if self._dispatcher is not None:
-                    await self._dispatcher.aclose()
-                    if self.app._extensions.get(self._dispatcher.extension_name) is self._dispatcher:
-                        self.app._extensions.pop(self._dispatcher.extension_name)
+                    try:
+                        await self._dispatcher.aclose()
+                    finally:
+                        if self.app._extensions.get(self._dispatcher.extension_name) is self._dispatcher:
+                            self.app._extensions.pop(self._dispatcher.extension_name)
             except Exception as exc:
                 if self.failure is None:
                     self.failure = exc
@@ -494,26 +513,40 @@ class AsyncEngine:
         self._check_loop()
         if asyncio.current_task() is self._consumer:
             raise RuntimeError("schedule reload outside a strategy callback")
-        async with self._lock:
-            self.ensure_order_allowed()
-            self._reloading = True
-            try:
-                if self._refresh is not None:
-                    self._refresh.cancel()
-                    await asyncio.gather(self._refresh, return_exceptions=True)
-                await self.flush()
-                await self._close_interfaces()
-                self._raise_failure()
-                self.app.init_finished = False
-                for extension in self.app._extensions.values():
-                    extension._reset_init()
-                if self._dispatcher is not None:
-                    self._dispatcher.init = False
-                await self._open_interfaces()
-                self._refresh = self._spawn(self._refresh_loop())
-                self._refresh.add_done_callback(self._task_done)
-            except BaseException:
-                self._ensure_close()
-                raise
-            finally:
-                self._reloading = False
+        if self.app.config.get("PATTERN") != "real":
+            raise RuntimeError("reload is only supported in real mode")
+        close_needed = False
+        try:
+            async with self._lock:
+                self.ensure_order_allowed()
+                self._reloading = True
+                try:
+                    if self._refresh is not None:
+                        self._refresh.cancel()
+                        await asyncio.gather(self._refresh, return_exceptions=True)
+                    await self._close_interfaces()
+                    # Drain any tail events emitted while the old interfaces were
+                    # closing before resetting init flags for the new session.
+                    await self.flush()
+                    self._raise_failure()
+                    self.app.init_finished = False
+                    for extension in self.app._extensions.values():
+                        extension._reset_init()
+                    if self._dispatcher is not None:
+                        self._dispatcher.init = False
+                    await self._open_interfaces()
+                    self._refresh = self._spawn(self._refresh_loop())
+                    self._refresh.add_done_callback(self._task_done)
+                except BaseException as exc:
+                    if self.failure is None and isinstance(exc, Exception) and not isinstance(exc, asyncio.CancelledError):
+                        self.failure = exc
+                    self._closing = True
+                    self._ensure_close()
+                    close_needed = True
+                    raise
+                finally:
+                    self._reloading = False
+        except BaseException:
+            if close_needed and self._close_task is not None:
+                await asyncio.shield(self._close_task)
+            raise

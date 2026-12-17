@@ -208,28 +208,39 @@ class Action(object):
             # or
             self.cancel("id2", None, exchange=Exchange.SHFE, local_symbol="rb2101.SHFE")
         """
-        if "." in id:
-            orderid = id.split(".")[1]
-        else:
-            orderid = id
-        if origin is None and len(kwargs) != 0:
-            """ 传入origin """
-            exchange = kwargs.get("exchange")
-            if isinstance(exchange, Exchange):
-                exchange = exchange.value
-            local_symbol = kwargs.get("local_symbol")
-        elif origin is not None and len(kwargs) == 0:
-            """ 传入kwargs """
+        id = str(id)
+        if origin is not None:
+            if getattr(origin, "order_id", None) is not None and id == str(origin.order_id):
+                orderid = id
+            elif "." in id:
+                orderid = id.split(".", 1)[1]
+            else:
+                orderid = id
             exchange = origin.exchange
             if isinstance(exchange, Exchange):
                 exchange = exchange.value
             local_symbol = origin.local_symbol
+        elif "exchange" in kwargs or "local_symbol" in kwargs:
+            orderid = id.split(".", 1)[1] if "." in id else id
+            local_symbol = kwargs.get("local_symbol")
+            if not local_symbol:
+                raise ValueError("撤单缺少 local_symbol 参数")
+            exchange = kwargs.get("exchange")
+            if exchange is None and "." in local_symbol:
+                exchange = local_symbol.split(".", 1)[1]
+            if isinstance(exchange, Exchange):
+                exchange = exchange.value
         else:
-            """ 如果两个都不传"""
             order = self.app.recorder.get_order(id)
+            if not order:
+                for candidate in list(self.app.recorder.orders.values()):
+                    if str(candidate.order_id) == id:
+                        order = candidate
+                        break
             if not order:
                 print("找不到订单啦... 撤不了哦")
                 return None
+            orderid = str(order.order_id)
             exchange = order.exchange
             if isinstance(exchange, Exchange):
                 exchange = exchange.value
@@ -256,7 +267,8 @@ class Action(object):
 
         def cal_req(position, volume, app) -> List:
             # 判断是否为上期所或者能源交易所 / whether the exchange is SHFE or INE
-            if position.exchange.value not in app.config["TODAY_EXCHANGE"]:
+            exchange_code = getattr(position.exchange, "value", position.exchange)
+            if exchange_code not in app.config["TODAY_EXCHANGE"]:
                 return [[Offset.CLOSE, volume]]
 
             if app.config["CLOSE_PATTERN"] == "today":
@@ -444,7 +456,8 @@ class CtpbeeApi(BeeApi):
                     self.__init_ready = True
                     return self.on_init(True)
             elif event.type == EVENT_TIMER:
-                return self.on_realtime()
+                func = self.map[EVENT_TIMER]
+                return func(self)
             else:
                 func = self.map[event.type]
                 return func(self, event.data)
@@ -619,7 +632,7 @@ class CtpbeeApi(BeeApi):
         Return:
             None
         """
-        raise NotImplemented
+        raise NotImplementedError
 
     def on_trade(self, trade: TradeData) -> None:
         """
@@ -770,7 +783,7 @@ class CtpbeeApi(BeeApi):
 
 
 class Tool:
-    __base_func__ = ["tick", "order", "trade", "account", "position"]
+    __base_func__ = ["tick", "bar", "order", "trade", "account", "position"]
 
     def __init__(self, name: str, app=None):
         self._name = name
@@ -819,6 +832,10 @@ class Tool:
     # 回调收到的是方法的【返回值】(基类方法返回 None)。
     @tool_register(ToolRegisterType.TICK)
     def on_tick(self, tick: TickData):
+        pass
+
+    @tool_register(ToolRegisterType.BAR)
+    def on_bar(self, bar: BarData):
         pass
 
     @tool_register(ToolRegisterType.TRADE)

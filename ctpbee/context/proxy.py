@@ -490,8 +490,12 @@ class LocalStack(object):
 
         """Pushes a new item to the stack"""
         with self.lock:
-            self._local.append(obj)
+            prev = self._simple.get(name)
             self._simple[name] = obj
+            if prev is not None and prev is not obj and not any(v is prev for v in self._simple.values()):
+                self._local = [item for item in self._local if item is not prev]
+            self._local = [item for item in self._local if item is not obj]
+            self._local.append(obj)
         return self._local
 
     def switch(self, name: Text):
@@ -516,12 +520,13 @@ class LocalStack(object):
         """Removes the topmost item from the stack, will return the
         old value or `None` if the stack was already empty.
         """
-        if self._local is None:
-            return None
-        elif len(self._local) == 1:
-            return self._local[-1]
-        else:
-            return self._local.pop()
+        with self.lock:
+            if not self._local:
+                return None
+            obj = self._local.pop()
+            for key in [k for k, v in self._simple.items() if v is obj]:
+                del self._simple[key]
+            return obj
 
     @property
     def top(self):

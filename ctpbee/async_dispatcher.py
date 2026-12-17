@@ -19,6 +19,7 @@ async def _close_resource(resource):
 
 
 class AsyncDispatcher(CtpbeeApi):
+    _bypass_instrument_filter = True
     _ORDER_MAP_MAX = Dispatcher._ORDER_MAP_MAX
     _remember_order = Dispatcher._remember_order
 
@@ -53,6 +54,7 @@ class AsyncDispatcher(CtpbeeApi):
         self._subscriber_generation = 0
         self._subscriber_interval = interval
         self._closed = False
+        self._close_task = None
         self._tasks = []
         self._pubsub = None
         self.init = False
@@ -187,12 +189,13 @@ class AsyncDispatcher(CtpbeeApi):
             self._remember_order(request.order_id, message.index)
         elif isinstance(request, QueryContract):
             recorder = self.app.recorder
-            objects = (list(recorder.positions.values()) + recorder.get_all_contracts()
+            contracts = recorder.get_all_contracts()
+            objects = (list(recorder.positions.values()) + contracts
                        + recorder.get_all_orders() + recorder.get_all_trades())
             for obj in objects:
                 await self._publish(self.order_down_kernel, DDDR(obj=obj, index=request.index).encode())
             payload = json.dumps({"data": json.dumps({"type": "init_complete",
-                                                      "count": len(recorder.contracts)}),
+                                                      "count": len(contracts)}),
                                   "index": request.index}, ensure_ascii=False)
             await self._publish(self.order_down_kernel, payload)
 
@@ -224,36 +227,61 @@ class AsyncDispatcher(CtpbeeApi):
         self._tick_queue.put_nowait(tick)
 
     async def on_order(self, order):
+        if self._closed:
+            return
         index = self.order_key_map.get(str(order.order_id), 0)
         await self._publish(self.order_down_kernel, DDDR(obj=order, index=index).encode())
 
     async def on_trade(self, trade):
+        if self._closed:
+            return
         await self._publish(self.order_down_kernel, DDDR(obj=trade, index=None).encode())
 
     async def on_position(self, position):
+        if self._closed:
+            return
         await self._publish(self.order_down_kernel, DDDR(obj=position, index=None).encode())
 
     async def on_account(self, account):
+        if self._closed:
+            return
         await self._publish(self.order_down_kernel, DDDR(obj=account, index=None).encode())
 
     def on_contract(self, contract):
+        if self._closed:
+            return
         if not self.init:
             for symbol in self.app.config.get("SUBSCRIBE_CONTRACT", []):
                 self.action.subscribe(symbol)
             self.init = True
 
-    async def aclose(self):
-        if self._closed:
-            return
+    async def _aclose_impl(self):
         self._closed = True
-        for task in self._tasks:
-            task.cancel()
-        await asyncio.gather(*self._tasks, return_exceptions=True)
         try:
-            if self._pubsub is not None:
-                await _close_resource(self._pubsub)
+            for task in self._tasks:
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
         finally:
-            self._pubsub = None
-            # Reliable callbacks were awaited by the engine before cleanup.
-            self._set_tick_subscribers(0)
-            await _close_resource(self.rd_client)
+            try:
+                if self._pubsub is not None:
+                    try:
+                        await _close_resource(self._pubsub)
+                    except Exception as exc:
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        _warn_throttled("async_close_pubsub", "Redis pubsub close failed: {!r}".format(exc))
+            finally:
+                self._pubsub = None
+                # Reliable callbacks were awaited by the engine before cleanup.
+                self._set_tick_subscribers(0)
+                try:
+                    await _close_resource(self.rd_client)
+                except Exception as exc:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    _warn_throttled("async_close_client", "Redis client close failed: {!r}".format(exc))
+
+    async def aclose(self):
+        if self._close_task is None:
+            self._close_task = asyncio.ensure_future(self._aclose_impl())
+        await asyncio.shield(self._close_task)

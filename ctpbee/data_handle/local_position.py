@@ -188,6 +188,7 @@ class PositionHolding:
             self.short_pnl = position.pnl
             self.short_price = position.price
             self.short_open_price = position.open_price
+        self._pnl_sig = None
 
     def update_order(self, order: OrderData):
         """"""
@@ -215,7 +216,15 @@ class PositionHolding:
         签名里: 签名始终拿【当前属性值】比对, 外部改动之后即使价格没动,
         下一个 tick 也会重算, 不会留下陈旧盈亏。
         """
-        sig = (self.long_pos, self.long_price, self.short_pos, self.short_price, self.size)
+        sig = (
+            self.long_pos,
+            self.long_price,
+            self.long_open_price,
+            self.short_pos,
+            self.short_price,
+            self.short_open_price,
+            self.size,
+        )
         if (tick.last_price == self.last_price
                 and pre_settlement_price == self.pre_settlement_price
                 and sig == self._pnl_sig):
@@ -228,7 +237,15 @@ class PositionHolding:
 
     def update_bar(self, bar, pre_close):
         """ K 线更新, 跳过逻辑与 update_tick 相同 """
-        sig = (self.long_pos, self.long_price, self.short_pos, self.short_price, self.size)
+        sig = (
+            self.long_pos,
+            self.long_price,
+            self.long_open_price,
+            self.short_pos,
+            self.short_price,
+            self.short_open_price,
+            self.size,
+        )
         if (bar.close_price == self.last_price
                 and pre_close == self.pre_settlement_price
                 and sig == self._pnl_sig):
@@ -262,24 +279,30 @@ class PositionHolding:
                 elif order.offset == Offset.CLOSEYESTERDAY:
                     self.short_yd_frozen += frozen
                 elif order.offset == Offset.CLOSE:
-                    self.short_td_frozen += frozen
+                    if _is_today_exchange(self.exchange):
+                        self.short_yd_frozen += frozen
+                    else:
+                        self.short_td_frozen += frozen
 
-                    if self.short_td_frozen > self.short_td:
-                        self.short_yd_frozen += (self.short_td_frozen
-                                                 - self.short_td)
-                        self.short_td_frozen = self.short_td
+                        if self.short_td_frozen > self.short_td:
+                            self.short_yd_frozen += (self.short_td_frozen
+                                                     - self.short_td)
+                            self.short_td_frozen = self.short_td
             elif order.direction == Direction.SHORT:
                 if order.offset == Offset.CLOSETODAY:
                     self.long_td_frozen += frozen
                 elif order.offset == Offset.CLOSEYESTERDAY:
                     self.long_yd_frozen += frozen
                 elif order.offset == Offset.CLOSE:
-                    self.long_td_frozen += frozen
+                    if _is_today_exchange(self.exchange):
+                        self.long_yd_frozen += frozen
+                    else:
+                        self.long_td_frozen += frozen
 
-                    if self.long_td_frozen > self.long_td:
-                        self.long_yd_frozen += (self.long_td_frozen
-                                                - self.long_td)
-                        self.long_td_frozen = self.long_td
+                        if self.long_td_frozen > self.long_td:
+                            self.long_yd_frozen += (self.long_td_frozen
+                                                    - self.long_td)
+                            self.long_td_frozen = self.long_td
 
             self.long_pos_frozen = self.long_td_frozen + self.long_yd_frozen
             self.short_pos_frozen = self.short_td_frozen + self.short_yd_frozen
